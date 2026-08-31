@@ -644,7 +644,13 @@ pub async fn coordinator_browser_methods(
                 CoordinatorRPCServerConnectionBase::new(state.coordinator.clone(), identity)
                     .submit_masked_inputs(
                         call.execution_id,
-                        batch.masked_inputs,
+                        // Browsers keep sending byte arrays; `WireBytes` only changes the
+                        // native transport's encoding.
+                        batch
+                            .masked_inputs
+                            .into_iter()
+                            .map(crate::WireBytes::from)
+                            .collect(),
                         batch.reserved_indices,
                     )
                     .await?;
@@ -784,7 +790,7 @@ pub async fn coordinator_browser_methods(
                     .filter_map(|(index, slot)| {
                         (execution.input_slot_client(slot) == Some(&client_identity)).then_some(index)
                     })
-                    .any(|index| execution.masked_inputs[index].is_some());
+                    .any(|index| execution.masked_inputs[index]);
                 if already_submitted {
                     return Err(auth_error(
                         "this identity has already submitted its input for this execution and cannot bind again",
@@ -1022,12 +1028,11 @@ impl CoordinatorRPCServerSharedBase {
         let own_input_submitted = !input_indices.is_empty()
             && input_indices
                 .iter()
-                .all(|index| execution.masked_inputs[*index as usize].is_some());
+                .all(|index| execution.masked_inputs[*index as usize]);
         let output_share_count = execution
             .output_shares
-            .keys()
-            .filter(|(candidate, _)| candidate == client)
-            .count();
+            .get(client)
+            .map_or(0, std::collections::HashMap::len);
         let assigned_clients = execution
             .input_assignments
             .iter()
@@ -1041,7 +1046,7 @@ impl CoordinatorRPCServerSharedBase {
                     .iter()
                     .enumerate()
                     .filter(|(_, slot)| execution.input_slot_client(slot) == Some(*candidate))
-                    .all(|(index, _)| execution.masked_inputs[index].is_some())
+                    .all(|(index, _)| execution.masked_inputs[index])
             })
             .count() as u64;
         Ok(BrowserExecutionStatus {
@@ -1056,7 +1061,7 @@ impl CoordinatorRPCServerSharedBase {
             submitted_inputs: execution
                 .masked_inputs
                 .iter()
-                .filter(|input| input.is_some())
+                .filter(|submitted| **submitted)
                 .count() as u64,
             total_clients: assigned_clients.len() as u64,
             submitted_clients,
@@ -1086,22 +1091,25 @@ impl CoordinatorRPCServerSharedBase {
         if !execution.output_clients.contains(client) {
             return Err(rpc_error(-32012, "client is not authorized for output"));
         }
-        let received = execution
-            .output_shares
-            .keys()
-            .filter(|(candidate, _)| candidate == client)
-            .count();
-        if received < execution.registration.min_output_shares as usize {
+        let Some(client_shares) = execution.output_shares.get(client) else {
+            return Ok(None);
+        };
+        if client_shares.len() < execution.registration.min_output_shares as usize {
             return Ok(None);
         }
+        // Byte arrays on the browser wire, as before `WireBytes`.
         let shares = execution
             .output_party_order
             .iter()
             .map(|party| {
-                execution
-                    .output_shares
-                    .get(&(client.clone(), party.clone()))
-                    .cloned()
+                client_shares
+                    .get(party)
+                    .map(|(encapped_key, ciphertext)| {
+                        (
+                            encapped_key.as_slice().to_vec(),
+                            ciphertext.as_slice().to_vec(),
+                        )
+                    })
                     .unwrap_or_default()
             })
             .collect();
@@ -2305,7 +2313,7 @@ mod tests {
             .executions
             .get_mut(&execution_id())
             .expect("execution")
-            .masked_inputs[0] = Some(vec![1, 2, 3]);
+            .masked_inputs[0] = true;
 
         let second_assertion =
             make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 2);

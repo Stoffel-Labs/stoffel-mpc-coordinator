@@ -9,7 +9,7 @@ use stoffel_mpc_coordinator_off_chain::tests::fake_coord::{
 use stoffel_mpc_coordinator_off_chain::{
     AdmissionPolicy, AssignedMaskReservation, ClientAssociation, ClientSlotSpec,
     CoordinatorRPCBaseClient, ExecutionRegistration, InputAssignment, OneOffShutdownConfig,
-    OpenExecutionRegistration, DEFAULT_MAX_CONCURRENT_EXECUTIONS,
+    OpenExecutionRegistration, WireBytes, DEFAULT_MAX_CONCURRENT_EXECUTIONS,
 };
 use stoffel_mpc_coordinator_shared::self_signed_certs::{client_cert, server_cert};
 use stoffel_mpc_coordinator_shared::tests::fake_coord::{
@@ -42,6 +42,17 @@ fn free_port() -> u16 {
 
 fn execution(byte: u8) -> ExecutionId {
     ExecutionId::from_bytes([byte; 32])
+}
+
+#[test]
+fn wire_bytes_use_compact_base64_only() {
+    let bytes = WireBytes(vec![0, 1, 127, 128, 255]);
+    assert_eq!(serde_json::to_string(&bytes).unwrap(), "\"AAF/gP8=\"");
+    assert_eq!(
+        serde_json::from_str::<WireBytes>("\"AAF/gP8=\"").unwrap(),
+        bytes
+    );
+    assert!(serde_json::from_str::<WireBytes>("[0,1,127,128,255]").is_err());
 }
 
 fn cert_parts(cert: &Arc<rcgen::CertifiedKey<rcgen::KeyPair>>) -> (Vec<u8>, Vec<u8>) {
@@ -1301,7 +1312,7 @@ async fn end_to_end_fake_coord() {
 }
 
 #[tokio::test]
-async fn output_waiters_receive_threshold_and_later_share_snapshots() {
+async fn output_waiters_receive_exactly_one_threshold_snapshot() {
     stoffel_mpc_coordinator_shared::setup_test();
 
     let execution_id = ExecutionId::from_bytes([0x65; 32]);
@@ -1376,7 +1387,10 @@ async fn output_waiters_receive_threshold_and_later_share_snapshots() {
             &mut rng,
         )
         .unwrap();
-        (encapsulated.to_bytes().to_vec(), ciphertext)
+        (
+            WireBytes(encapsulated.to_bytes().to_vec()),
+            WireBytes(ciphertext),
+        )
     });
     for round in [
         Round::Preprocessing,
@@ -1446,7 +1460,7 @@ async fn output_waiters_receive_threshold_and_later_share_snapshots() {
             outputs[0].clone(),
             outputs[1].clone(),
             outputs[2].clone(),
-            (Vec::new(), Vec::new()),
+            (WireBytes::default(), WireBytes::default()),
         ],
         "threshold snapshots retain the authenticated sender positions",
     );
@@ -1454,17 +1468,22 @@ async fn output_waiters_receive_threshold_and_later_share_snapshots() {
     CoordinatorRPCBaseClient::send_output_shares(
         &node_rpcs[3],
         execution_id,
-        output_id,
+        output_id.clone(),
         outputs[3].clone(),
     )
     .await
     .unwrap();
-    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_a.next())
-        .await
-        .expect("additional-share snapshot must be delivered")
-        .expect("subscription must remain open after threshold delivery")
-        .expect("additional-share snapshot must deserialize");
-    assert_eq!(snapshot, outputs.to_vec());
+    let later = tokio::time::timeout(std::time::Duration::from_millis(100), waiter_a.next()).await;
+    assert!(
+        !matches!(later, Ok(Some(Ok(_)))),
+        "later party shares must not redeliver a growing output snapshot"
+    );
+    assert!(
+        CoordinatorRPCBaseClient::obtain_output_shares(&output_rpc, execution_id)
+            .await
+            .is_err(),
+        "a delivered output must not open a second subscription"
+    );
 }
 
 // A client that abandons a still-pending `receive_assigned_mask_shares` subscription (e.g. it
