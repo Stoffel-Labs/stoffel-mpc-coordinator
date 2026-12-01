@@ -48,8 +48,10 @@ impl stoffel_mpc_coordinator_shared::rpc::RPCServerConnection for CoordinatorCon
 
     fn into_rpc(self) -> RpcModule<Self> {
         let mut rpc = crate::StoffelCoordinatorRPCServer::into_rpc(self.clone());
-        let base_rpc = crate::CoordinatorRPCBaseServer::into_rpc(self.base);
+        let base_rpc = crate::CoordinatorRPCBaseServer::into_rpc(self.base.clone());
         rpc.merge(base_rpc).unwrap();
+        let admission_rpc = crate::CoordinatorAdmissionRPCServer::into_rpc(self.base);
+        rpc.merge(admission_rpc).unwrap();
         rpc
     }
 }

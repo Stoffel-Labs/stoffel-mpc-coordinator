@@ -130,6 +130,30 @@ programs with `stoffel --mpc-backend honeybadger -b program.stfl` or
 `stoffel --mpc-backend avss -b program.stfl`. Without `--program`, the backend is chosen with
 `--backend` (default `honeybadger`).
 
+### Open admission
+
+By default every client of a one-off execution is named at startup (`--admission
+pre-registered`). With `--admission open`, only the program's client slots are fixed at startup,
+taken from the `--program` manifest (whose `client_slot`s must be exactly `0..k`). Any native mTLS
+client that is not an MPC party then binds a free slot itself with the `associate_client` RPC
+method, first come, first served, until input collection begins:
+
+```sh
+cargo run --bin run-coord -- \
+  --one-off <hash>,<execution-id> \
+  --server-cert ids/pub/coord.crt --server-key ids/priv/coord.der \
+  --n 5 --t 1 \
+  --initial-mpc-nodes ids/pub/nodes/node0.crt,ids/pub/nodes/node1.crt,ids/pub/nodes/node2.crt,ids/pub/nodes/node3.crt,ids/pub/nodes/node4.crt \
+  --program program.stflb \
+  --admission open
+```
+
+`--admission open` requires `--one-off` and `--program`, and refuses `--client-bindings`,
+`--output-clients` and `--n-inputs`. Browser clients cannot join an open execution: they are only
+ever admitted as identities named in a registration. Use open admission only where reaching the
+coordinator is already access-controlled, since anyone who completes an mTLS handshake with it can
+bind every slot.
+
 ### Browser listener
 
 A standing coordinator can additionally serve browser clients over ordinary server-authenticated
@@ -166,6 +190,7 @@ WebSocket handshake without offering a prompt. `--browser-addr` is not yet suppo
 | `--output-clients` | — | Comma-separated DER certificates of the output clients (see above for use with `--program`). |
 | `--program` | — | Compiled `.stflb` whose IO manifest determines backend, inputs, and outputs (`--one-off` only). |
 | `--client-bindings` | — | Comma-separated `<client_slot>=<cert>` pairs (`--one-off` with `--program` only). |
+| `--admission` | `pre-registered` | `pre-registered` or `open` (see [Open admission](#open-admission)). |
 | `--backend` | `honeybadger` | `honeybadger` or `avss`; used with `--one-off` when `--program` is not given. |
 | `--browser-addr` | — | Bind address of the browser listener; requires `--browser-tls-cert-chain`, `--browser-tls-key`, and `--webauthn-rp-id`. |
 | `--browser-port` | `31416` | Port of the browser listener. |
@@ -248,6 +273,7 @@ Key behaviors:
 - **Mask-share distribution**: each MPC node runs a `node_rpc::NodeRPCServer`. After learning a client's reserved index from the coordinator, the node delivers its mask share to the client over a dedicated WebSocket subscription authenticated by mTLS. The client collects `min_shares(t)` shares and reconstructs the mask locally.
 - **Output distribution**: MPC nodes HPKE-encrypt their output shares under the client's P-256 public key and call `send_output_shares`. Once the execution's `min_output_shares` (`min_shares(t)` of its backend) have arrived at the coordinator, they are forwarded to the client's `obtain_output_shares` subscription.
 - **Bound VM IO layout**: `.stflb` bytecode can carry a client IO manifest built from `ClientStore.take_share*` and client-output calls. Off-chain startup binds VM `client_slot` values to certificate public keys, derives input-mask capacity from bound input counts, and authorizes output clients from bound output counts. Scalar IO types stay with the SDK/VM manifest and are not interpreted by the coordinator. On-chain contracts/events do not yet carry this layout metadata; equivalent Solidity support is deferred.
+- **Client admission**: an execution is either `AdmissionPolicy::PreRegistered`, with every client named in its `ExecutionRegistration` (the only kind `register_execution` creates), or `AdmissionPolicy::Open`, registered in-process with `CoordinatorRPCServerSharedBase::register_open_execution` from an `OpenExecutionRegistration` that fixes only the client slots. In an open execution, native clients bind slots with `associate_client` (`CoordinatorAdmissionRPC`) until input collection begins; `InputCollection` (or, without inputs, `MPCExecution`) waits until every slot is bound, and MPC parties then read the bound identities, by slot, with `get_client_admissions`. Browser clients cannot bind open-execution slots.
 - **Authentication**: all native connections use mutual TLS. The client's identity is the raw public key (the certificate's `subjectPublicKey` bytes), used consistently towards both the coordinator and node RPC servers.
 - **Late-subscriber safety**: the coordinator keeps each execution's event history and replays it to subscribers that join after events have fired.
 - **One-off shutdown**: `request_shutdown` lets the designated party stop a one-off coordinator after it has confirmed the execution finished; standing coordinators reject it.
@@ -269,6 +295,7 @@ The off-chain coordinator is split into two RPC trait layers:
 
 1. **`StoffelCoordinatorRPC`**: the developer-facing interface containing only the round-transition methods (`start_preprocessing`, `reserve_input_masks`, etc.). Implement this on a custom connection type to embed application logic into each transition.
 2. **`CoordinatorRPCBase`**: pre-implemented by the library, covering execution registration, round transitions, index reservation, input submission, output distribution, shutdown, and all subscriptions.
+3. **`CoordinatorAdmissionRPC`**: pre-implemented by the library, covering open admission (`associate_client`, `get_client_admissions`). A custom connection type exposes it by merging `CoordinatorAdmissionRPCServer::into_rpc` of its `CoordinatorRPCServerConnectionBase` into its RPC module, as `tests::fake_coord::CoordinatorConnection` does.
 
 ## Common Features
 
