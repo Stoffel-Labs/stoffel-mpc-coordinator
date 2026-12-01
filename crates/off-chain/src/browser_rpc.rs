@@ -667,6 +667,16 @@ pub async fn coordinator_browser_methods(
                     .get(&call.execution_id)
                     .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
 
+                // Browser clients are only ever admitted as identities named in the
+                // registration. An open execution names none: its slots are bound late by native
+                // mTLS clients (`associate_client`), and those identities must not become WebAuthn
+                // candidates either.
+                if execution.admission() == crate::AdmissionPolicy::Open {
+                    return Err(auth_error(
+                        "browser clients cannot join an open-admission execution",
+                    ));
+                }
+
                 // A WebAuthn assertion binds to one specific already-known credential - this
                 // is not a "try every roster entry" scan (that pattern is reserved for cases
                 // with no other way to establish which identity is claimed): the assertion's
@@ -2013,6 +2023,52 @@ mod tests {
             serde_json::from_value(response["client_identity"].clone())
                 .expect("client_identity field");
         assert_eq!(resolved_identity, on_roster_public_key);
+    }
+
+    #[tokio::test]
+    async fn bind_refuses_an_open_execution_even_for_a_natively_bound_identity() {
+        use crate::{ClientSlotSpec, CoordinatorAdmissionRPCServer, OpenExecutionRegistration};
+
+        let signing_key = test_signing_key();
+        let public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
+        let mut coordinator =
+            CoordinatorRPCServerSharedBase::new(3, 1, vec![vec![10], vec![11], vec![12]])
+                .expect("valid topology");
+        coordinator
+            .register_open_execution(OpenExecutionRegistration {
+                execution_id: execution_id(),
+                program_hash: [9; 32],
+                client_slots: vec![ClientSlotSpec {
+                    input_count: 1,
+                    output_count: 1,
+                }],
+                min_output_shares: 3,
+            })
+            .expect("register open execution");
+        let shared = Arc::new(Mutex::new(coordinator));
+
+        // The worst case: a native client holding the passkey's own key binds the slot, so the
+        // identity is admitted to the execution. A browser still must not get in with it.
+        CoordinatorRPCServerConnectionBase::new(shared.clone(), public_key.clone())
+            .associate_client(execution_id(), None)
+            .await
+            .expect("a native client binds the open slot");
+
+        let methods = coordinator_browser_methods(shared, TEST_RP_ID, None).await;
+        let ecdsa_public_key = b"ecdsa-pub".to_vec();
+        let ecdh_public_key = b"ecdh-pub".to_vec();
+        let challenge = webauthn_bind_challenge(&ecdsa_public_key, &ecdh_public_key);
+        let assertion = make_assertion(&signing_key, &challenge);
+        let params = bind_params(&assertion, &ecdsa_public_key, &ecdh_public_key, b"");
+
+        let result: Result<serde_json::Value, _> = methods
+            .call("browser_bind_webauthn_identity", (params,))
+            .await;
+        let error = result.expect_err("a browser must not bind to an open execution");
+        assert!(
+            error.to_string().contains("open-admission"),
+            "unexpected error: {error}"
+        );
     }
 
     #[tokio::test]

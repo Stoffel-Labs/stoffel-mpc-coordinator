@@ -7,8 +7,9 @@ use stoffel_mpc_coordinator_off_chain::tests::fake_coord::{
     HoneyBadgerOffChainCoordinatorClient, HoneyBadgerOffChainCoordinatorServer,
 };
 use stoffel_mpc_coordinator_off_chain::{
-    AssignedMaskReservation, CoordinatorRPCBaseClient, ExecutionRegistration, InputAssignment,
-    OneOffShutdownConfig, DEFAULT_MAX_CONCURRENT_EXECUTIONS,
+    AdmissionPolicy, AssignedMaskReservation, ClientAssociation, ClientSlotSpec,
+    CoordinatorRPCBaseClient, ExecutionRegistration, InputAssignment, OneOffShutdownConfig,
+    OpenExecutionRegistration, DEFAULT_MAX_CONCURRENT_EXECUTIONS,
 };
 use stoffel_mpc_coordinator_shared::self_signed_certs::{client_cert, server_cert};
 use stoffel_mpc_coordinator_shared::tests::fake_coord::{
@@ -1525,4 +1526,276 @@ async fn resubscribing_for_assigned_mask_shares_supersedes_stale_request() {
         .expect("assigned share must deserialize");
     assert_eq!(assigned_shares.len(), 1);
     assert_eq!(assigned_shares[0].reserved_index, 1);
+}
+
+fn open_coordinator_state(
+    execution_id: ExecutionId,
+    n: u64,
+    t: u64,
+    nodes: Vec<Vec<u8>>,
+    client_slots: Vec<ClientSlotSpec>,
+) -> HoneyBadgerCoordinatorRPCServerSharedBase {
+    let mut state = HoneyBadgerCoordinatorRPCServerSharedBase::new(n, t, nodes).unwrap();
+    state
+        .register_open_execution(OpenExecutionRegistration {
+            execution_id,
+            program_hash: [1; 32],
+            client_slots,
+            min_output_shares: 1,
+        })
+        .unwrap();
+    assert_eq!(
+        state.admission_policy(execution_id),
+        Some(AdmissionPolicy::Open)
+    );
+    state
+}
+
+fn slot(input_count: u64, output_count: u64) -> ClientSlotSpec {
+    ClientSlotSpec {
+        input_count,
+        output_count,
+    }
+}
+
+fn assert_refused<T: std::fmt::Debug>(
+    result: Result<T, stoffel_mpc_coordinator_shared::CoordinatorError>,
+    needle: &str,
+) {
+    let error = result.expect_err("the call must be refused");
+    assert!(
+        error.to_string().contains(needle),
+        "expected a refusal mentioning {needle:?}, got {error}"
+    );
+}
+
+#[tokio::test]
+async fn open_admission_binds_unregistered_native_clients_to_free_slots() {
+    stoffel_mpc_coordinator_shared::setup_test();
+    let node_cert = client_cert();
+    let node_key = node_cert.signing_key.public_key_raw().to_vec();
+    let (a_cert, b_cert, c_cert) = (client_cert(), client_cert(), client_cert());
+    let a_key = a_cert.signing_key.public_key_raw().to_vec();
+    let b_key = b_cert.signing_key.public_key_raw().to_vec();
+    let execution_id = execution(0x61);
+    // Slot 0 owns inputs 0..2 and one output, slot 1 owns input 2 and no output.
+    let state = open_coordinator_state(
+        execution_id,
+        1,
+        0,
+        vec![node_key],
+        vec![slot(2, 1), slot(1, 0)],
+    );
+    let port = free_port();
+    let _server = HoneyBadgerOffChainCoordinatorServer::start_coord_from_cert(
+        state,
+        "127.0.0.1",
+        port,
+        0,
+        server_cert(),
+    )
+    .await
+    .unwrap();
+    let node = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, node_cert).await;
+    let mut a = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 1, a_cert).await;
+    let mut b = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, b_cert).await;
+    let c = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, c_cert).await;
+
+    // None of these identities is in any registration; each binds the next free slot.
+    let a_slot = a.associate_client(None).await.unwrap();
+    assert_eq!(
+        a_slot,
+        ClientAssociation {
+            client_slot: 0,
+            input_start: 0,
+            input_count: 2,
+            output_count: 1,
+        }
+    );
+    assert_eq!(
+        a.associate_client(None).await.unwrap(),
+        a_slot,
+        "idempotent"
+    );
+    assert_eq!(
+        a.associate_client(Some(0)).await.unwrap(),
+        a_slot,
+        "idempotent"
+    );
+    assert_refused(a.associate_client(Some(1)).await, "already bound");
+
+    assert_refused(b.associate_client(Some(0)).await, "bound to another client");
+    assert_refused(b.associate_client(Some(7)).await, "does not exist");
+    let b_slot = b.associate_client(None).await.unwrap();
+    assert_eq!((b_slot.client_slot, b_slot.input_start), (1, 2));
+
+    assert_refused(c.associate_client(None).await, "Every client slot is bound");
+    assert_refused(node.associate_client(None).await, "MPC parties");
+    assert_refused(node.get_client_admissions().await, "can still bind");
+    assert_refused(a.get_client_admissions().await, "Only parties");
+
+    node.start_preprocessing().await.unwrap();
+    node.reserve_input_masks().await.unwrap();
+    a.wait_for_round(Round::InputMaskReservation).await.unwrap();
+    // Late binding gates reservations exactly as a registration would.
+    assert_refused(a.reserve_mask_indices(&[2]).await, "cannot reserve");
+    a.reserve_mask_indices(&[0, 1]).await.unwrap();
+    b.reserve_mask_indices(&[2]).await.unwrap();
+
+    node.collect_inputs().await.unwrap();
+    a.wait_for_round(Round::InputCollection).await.unwrap();
+    assert_eq!(
+        node.get_client_admissions().await.unwrap(),
+        vec![a_key, b_key]
+    );
+    let late = client_cert();
+    let late = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, late).await;
+    assert_refused(late.associate_client(None).await, "Association closed");
+}
+
+#[tokio::test]
+async fn open_admission_holds_input_collection_until_the_last_slot_is_bound() {
+    stoffel_mpc_coordinator_shared::setup_test();
+    let node_certs = (0..3).map(|_| server_cert()).collect::<Vec<_>>();
+    let public_keys = node_certs
+        .iter()
+        .map(|c| c.signing_key.public_key_raw().to_vec())
+        .collect::<Vec<_>>();
+    let execution_id = execution(0x62);
+    let state = open_coordinator_state(
+        execution_id,
+        3,
+        1,
+        public_keys,
+        vec![slot(1, 0), slot(0, 1)],
+    );
+    let port = free_port();
+    let _server = HoneyBadgerOffChainCoordinatorServer::start_coord_from_cert(
+        state,
+        "127.0.0.1",
+        port,
+        1,
+        server_cert(),
+    )
+    .await
+    .unwrap();
+    let mut nodes = Vec::new();
+    for cert in node_certs {
+        nodes.push(start_coord_client(execution_id, "127.0.0.1", port, 1, 3, 0, cert).await);
+    }
+    let mut input_client =
+        start_coord_client(execution_id, "127.0.0.1", port, 1, 3, 0, client_cert()).await;
+    let output_client =
+        start_coord_client(execution_id, "127.0.0.1", port, 1, 3, 1, client_cert()).await;
+
+    input_client.associate_client(None).await.unwrap();
+    propose_round(&nodes, Round::Preprocessing).await;
+    propose_round(&nodes, Round::InputMaskReservation).await;
+    input_client
+        .wait_for_round(Round::InputMaskReservation)
+        .await
+        .unwrap();
+    input_client.reserve_mask_indices(&[0]).await.unwrap();
+
+    // The output-only slot is still unbound, so the proposals are held.
+    propose_round(&nodes, Round::InputCollection).await;
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            nodes[0].wait_for_round(Round::InputCollection),
+        )
+        .await
+        .is_err(),
+        "InputCollection must not begin while a client slot is unbound"
+    );
+
+    // Binding the last slot releases the held round without another vote.
+    let association = output_client.associate_client(None).await.unwrap();
+    assert_eq!((association.client_slot, association.output_count), (1, 1));
+    tokio::time::timeout(
+        std::time::Duration::from_millis(2_000),
+        nodes[0].wait_for_round(Round::InputCollection),
+    )
+    .await
+    .expect("binding the last slot must release the held transition")
+    .unwrap();
+}
+
+#[tokio::test]
+async fn pre_registered_executions_refuse_association() {
+    stoffel_mpc_coordinator_shared::setup_test();
+    let node_cert = client_cert();
+    let execution_id = execution(0x63);
+    let state = coordinator_state(
+        execution_id,
+        1,
+        0,
+        vec![node_cert.signing_key.public_key_raw().to_vec()],
+        1,
+        vec![],
+    );
+    assert_eq!(
+        state.admission_policy(execution_id),
+        Some(AdmissionPolicy::PreRegistered)
+    );
+    let port = free_port();
+    let _server = HoneyBadgerOffChainCoordinatorServer::start_coord_from_cert(
+        state,
+        "127.0.0.1",
+        port,
+        0,
+        server_cert(),
+    )
+    .await
+    .unwrap();
+    let client = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, client_cert()).await;
+    let node = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, node_cert).await;
+    assert_refused(
+        client.associate_client(None).await,
+        "pre-registered clients only",
+    );
+    assert_refused(
+        node.get_client_admissions().await,
+        "pre-registered clients only",
+    );
+}
+
+#[test]
+fn open_registration_is_checked_and_keeps_its_id() {
+    let nodes = vec![vec![1u8], vec![2], vec![3]];
+    let mut state = HoneyBadgerCoordinatorRPCServerSharedBase::new(3, 1, nodes).unwrap();
+    let open = |client_slots| OpenExecutionRegistration {
+        execution_id: execution(0x64),
+        program_hash: [1; 32],
+        client_slots,
+        min_output_shares: 1,
+    };
+    assert!(state.register_open_execution(open(vec![])).is_err());
+    assert!(state
+        .register_open_execution(open(vec![slot(0, 0)]))
+        .is_err());
+    assert!(state
+        .register_open_execution(open(vec![slot(u64::MAX, 0), slot(1, 0)]))
+        .is_err());
+
+    state
+        .register_open_execution(open(vec![slot(1, 1)]))
+        .unwrap();
+    state
+        .register_open_execution(open(vec![slot(1, 1)]))
+        .expect("re-registering the same open execution is a no-op");
+    assert!(state
+        .register_open_execution(open(vec![slot(2, 1)]))
+        .is_err());
+    // A pre-registered registration cannot take over an open execution's ID either.
+    assert!(state
+        .register_execution(ExecutionRegistration {
+            execution_id: execution(0x64),
+            program_hash: [1; 32],
+            n_inputs: 1,
+            output_clients: vec![],
+            input_assignment: InputAssignment::default(),
+            min_output_shares: 1,
+        })
+        .is_err());
 }

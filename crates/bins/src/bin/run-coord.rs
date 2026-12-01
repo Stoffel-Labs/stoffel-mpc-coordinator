@@ -3,9 +3,9 @@ use std::collections::HashMap;
 use std::fs;
 use stoffel_mpc_coordinator_off_chain::tests::fake_coord::HoneyBadgerCoordinatorConnection;
 use stoffel_mpc_coordinator_off_chain::{
-    ClientIdentity, CoordinatorRPCServerSharedBase, ExecutionRegistration, InputAssignment,
-    InputClientRange, OffChainCoordinatorServer, OneOffShutdownConfig,
-    DEFAULT_ONE_OFF_SHUTDOWN_GRACE,
+    ClientIdentity, ClientSlotSpec, CoordinatorRPCServerSharedBase, ExecutionRegistration,
+    InputAssignment, InputClientRange, OffChainCoordinatorServer, OneOffShutdownConfig,
+    OpenExecutionRegistration, DEFAULT_ONE_OFF_SHUTDOWN_GRACE,
 };
 use stoffel_mpc_coordinator_shared::rpc::RPCServerConnection;
 use stoffel_mpc_coordinator_shared::{CoordinatorError, ExecutionId};
@@ -18,6 +18,18 @@ enum Backend {
     #[default]
     HoneyBadger,
     Avss,
+}
+
+/// `--admission`: how the one-off execution's clients are admitted.
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[clap(rename_all = "kebab-case")]
+enum Admission {
+    /// Every client is named at startup, with --client-bindings or --output-clients.
+    #[default]
+    PreRegistered,
+    /// Only the program's client slots are fixed at startup; any native mTLS client that is not
+    /// an MPC party binds a free slot with `associate_client`. Browser clients cannot join.
+    Open,
 }
 
 #[derive(Parser, Debug)]
@@ -62,6 +74,14 @@ struct Args {
 
     #[arg(long, value_delimiter=',', num_args=0..)]
     client_bindings: Vec<String>,
+
+    /// How the --one-off execution admits clients. `open` requires --one-off and --program, and
+    /// takes its client slots from the program's client IO manifest, whose `client_slot`s must
+    /// be exactly 0..k; it refuses --client-bindings, --output-clients and --n-inputs, since no
+    /// client is named at startup. Use `open` only where reaching the coordinator is already
+    /// access-controlled: anyone who completes an mTLS handshake can bind every slot.
+    #[arg(long, value_enum, default_value_t = Admission::PreRegistered)]
+    admission: Admission,
 
     #[arg(long, default_value = "127.0.0.1")]
     addr: String,
@@ -143,6 +163,31 @@ fn parse_one_off(value: &str) -> Result<OneOff, String> {
         .map_err(|_| "hash should be 32 bytes".to_string())?;
     let execution_id = parse_nonzero_execution_id(execution_id)?;
     Ok(OneOff { hash, execution_id })
+}
+
+/// The client slots of an open execution, from the program's client IO manifest. Slot indices
+/// are the manifest's `client_slot`s, so they must be exactly `0..k`.
+fn build_open_client_slots(
+    manifest: ClientIoManifest,
+) -> Result<Vec<ClientSlotSpec>, CoordinatorError> {
+    let mut schemas = manifest.clients;
+    schemas.sort_by_key(|schema| schema.client_slot);
+    for (position, schema) in schemas.iter().enumerate() {
+        if schema.client_slot != position as u64 {
+            return Err(CoordinatorError::JSONError(format!(
+                "open admission needs client_slots 0..{}, but the manifest has slot {} at position {position}",
+                schemas.len(),
+                schema.client_slot
+            )));
+        }
+    }
+    Ok(schemas
+        .into_iter()
+        .map(|schema| ClientSlotSpec {
+            input_count: schema.inputs.len() as u64,
+            output_count: schema.outputs.len() as u64,
+        })
+        .collect())
 }
 
 type InputAssignmentBuildResult = (InputAssignment, Vec<ClientIdentity>);
@@ -433,7 +478,37 @@ async fn main() {
     let port = args.port;
     let mut server_state =
         CoordinatorRPCServerSharedBase::new(n, t, public_keys).expect("invalid coordinator roster");
-    let one_off_execution_id = if let Some(OneOff { hash, execution_id }) = args.one_off {
+    let one_off_execution_id = if args.admission == Admission::Open {
+        let OneOff { hash, execution_id } = args
+            .one_off
+            .expect("--admission open requires --one-off: standing coordinators register executions over RPC, which admits pre-registered clients only");
+        assert!(
+            args.client_bindings.is_empty()
+                && args.output_clients.is_empty()
+                && args.n_inputs.is_none(),
+            "--admission open names no client at startup: drop --client-bindings, --output-clients and --n-inputs"
+        );
+        let program_path = args
+            .program
+            .expect("--admission open requires --program, whose manifest fixes the client slots");
+        let binary = stoffel_vm_types::compiled_binary::utils::load_from_file(program_path)
+            .expect("failed to load Stoffel bytecode");
+        let min_output_shares = match binary.client_io_manifest.mpc_backend {
+            MpcBackend::HoneyBadger => 2 * t + 1,
+            MpcBackend::Avss => t + 1,
+        };
+        let client_slots = build_open_client_slots(binary.client_io_manifest)
+            .expect("failed to read client slots from the client IO manifest");
+        server_state
+            .register_open_execution(OpenExecutionRegistration {
+                execution_id,
+                program_hash: hash,
+                client_slots,
+                min_output_shares,
+            })
+            .expect("failed to configure initial execution");
+        Some(execution_id)
+    } else if let Some(OneOff { hash, execution_id }) = args.one_off {
         let (mpc_backend, input_assignment, output_clients, n_inputs) =
             if let Some(program_path) = args.program {
                 let binary = stoffel_vm_types::compiled_binary::utils::load_from_file(program_path)
@@ -570,6 +645,61 @@ mod tests {
         assert_eq!(int_layout.ranges[0].count, 1);
         assert_eq!(int_layout.ranges.len(), bool_layout.ranges.len());
         assert_eq!(int_outputs, bool_outputs);
+    }
+
+    #[test]
+    fn open_client_slots_follow_the_manifest_slots() {
+        let schema = |client_slot, inputs, outputs| ClientIoSchema {
+            client_slot,
+            inputs: vec![ShareType::default_secret_int(); inputs],
+            outputs: vec![ShareType::default_secret_int(); outputs],
+        };
+        let manifest = |clients| ClientIoManifest {
+            mpc_backend: MpcBackend::HoneyBadger,
+            mpc_curve: MpcCurve::Bls12_381,
+            clients,
+            ..Default::default()
+        };
+
+        let slots =
+            build_open_client_slots(manifest(vec![schema(1, 0, 1), schema(0, 2, 0)])).unwrap();
+        assert_eq!(
+            slots,
+            vec![
+                ClientSlotSpec {
+                    input_count: 2,
+                    output_count: 0
+                },
+                ClientSlotSpec {
+                    input_count: 0,
+                    output_count: 1
+                },
+            ]
+        );
+        assert!(build_open_client_slots(manifest(vec![schema(0, 1, 0), schema(2, 1, 0)])).is_err());
+        assert!(build_open_client_slots(manifest(vec![schema(0, 1, 0), schema(0, 1, 0)])).is_err());
+    }
+
+    #[test]
+    fn admission_flag_defaults_to_pre_registered() {
+        let base = [
+            "run-coord",
+            "--initial-mpc-nodes",
+            "n.der",
+            "--server-cert",
+            "c",
+            "--server-key",
+            "k",
+            "--n",
+            "1",
+            "--t",
+            "0",
+        ];
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(args.admission, Admission::PreRegistered);
+        let args = Args::try_parse_from(base.into_iter().chain(["--admission", "open"])).unwrap();
+        assert_eq!(args.admission, Admission::Open);
+        assert!(Args::try_parse_from(base.into_iter().chain(["--admission", "invite"])).is_err());
     }
 
     #[test]
