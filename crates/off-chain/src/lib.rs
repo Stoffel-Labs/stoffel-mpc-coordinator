@@ -166,9 +166,10 @@ pub struct ClientSlotSpec {
     pub output_count: u64,
 }
 
-/// An execution under `AdmissionPolicy::Open`. Registered in-process only, with
-/// `CoordinatorRPCServerSharedBase::register_open_execution`; the `register_execution` RPC
-/// keeps registering pre-registered executions only.
+/// An execution under `AdmissionPolicy::Open`. Registered in-process with
+/// `CoordinatorRPCServerSharedBase::register_open_execution`, or by an MPC party with the
+/// `register_open_execution` RPC; the `register_execution` RPC keeps registering pre-registered
+/// executions only.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenExecutionRegistration {
     pub execution_id: ExecutionId,
@@ -1121,6 +1122,16 @@ pub trait CoordinatorRPCBase {
 /// connection into its module.
 #[rpc(server, client)]
 pub trait CoordinatorAdmissionRPC {
+    /// Registers an execution under `AdmissionPolicy::Open`, like
+    /// `CoordinatorRPCServerSharedBase::register_open_execution`. MPC parties only, as for
+    /// `register_execution`; every party of a standing deployment may send the same registration,
+    /// and identical re-registrations are no-ops.
+    #[method(name = "register_open_execution")]
+    async fn register_open_execution(
+        &self,
+        registration: OpenExecutionRegistration,
+    ) -> RpcResult<()>;
+
     /// Binds the calling native mTLS client to a free client slot of an open execution:
     /// `client_slot` when given, otherwise the lowest free slot. Allowed until input collection
     /// begins. Idempotent: a client that is already bound gets its slot back, unless it names a
@@ -1133,7 +1144,9 @@ pub trait CoordinatorAdmissionRPC {
     ) -> RpcResult<ClientAssociation>;
 
     /// The identity bound to each client slot of an open execution, by slot index. Served to MPC
-    /// parties only, and only once association has closed, so every party reads the same set.
+    /// parties only, and only once every slot is bound: bindings are never removed and a full
+    /// table has no free slot, so from then on the set cannot change and every party reads the
+    /// same one.
     #[method(name = "get_client_admissions")]
     async fn get_client_admissions(
         &self,
@@ -1153,7 +1166,7 @@ pub enum CoordinatorAdmissionRPCError {
     SlotOutOfRange = 22,
     /// The requested slot is bound to another client.
     SlotTaken = 23,
-    /// `get_client_admissions` before association has closed.
+    /// `get_client_admissions` while a slot is still unbound.
     AdmissionsNotFrozen = 33,
     /// The caller is already bound to a different slot.
     AlreadyAssociated = 30,
@@ -2161,6 +2174,29 @@ fn admission_error(code: CoordinatorAdmissionRPCError, message: String) -> Error
 
 #[async_trait]
 impl CoordinatorAdmissionRPCServer for CoordinatorRPCServerConnectionBase {
+    async fn register_open_execution(
+        &self,
+        registration: OpenExecutionRegistration,
+    ) -> RpcResult<()> {
+        let mut shared = self.d.lock().await;
+        if !shared.mpc_nodes.contains(&self.id) {
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::ServerError(NotParty as i32).code(),
+                "Only configured MPC parties can register executions.",
+                None::<()>,
+            ));
+        }
+        shared
+            .register_open_execution(registration)
+            .map_err(|error| {
+                ErrorObjectOwned::owned(
+                    ErrorCode::ServerError(ExecutionAlreadyRegistered as i32).code(),
+                    error.to_string(),
+                    None::<()>,
+                )
+            })
+    }
+
     async fn associate_client(
         &self,
         execution_id: ExecutionId,
@@ -2287,26 +2323,19 @@ impl CoordinatorAdmissionRPCServer for CoordinatorRPCServerConnectionBase {
                 format!("Execution {execution_id} admits pre-registered clients only"),
             ));
         }
-        // Association closes on entering a round whose precondition is that every slot is
-        // bound, so once it is closed the set is complete and can no longer change.
-        if d.association_open() {
+        // Bindings are never removed and a full table has no free slot, so once every slot is
+        // bound the set can no longer change.
+        let unbound = d.input_clients.iter().filter(|c| c.is_none()).count();
+        if unbound > 0 {
             return Err(admission_error(
                 E::AdmissionsNotFrozen,
-                format!("Clients can still bind slots in round {:?}", d.round),
+                format!(
+                    "{unbound} of {} client slots are not bound yet",
+                    d.input_clients.len()
+                ),
             ));
         }
-        d.input_clients
-            .iter()
-            .map(|client| {
-                client.clone().ok_or_else(|| {
-                    ErrorObjectOwned::owned(
-                        ErrorCode::InternalError.code(),
-                        "a client slot is unbound after association closed",
-                        None::<()>,
-                    )
-                })
-            })
-            .collect()
+        Ok(d.input_clients.iter().flatten().cloned().collect())
     }
 }
 
@@ -3360,8 +3389,19 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
             .map_err(|error| CoordinatorError::JSONError(error.to_string()))
     }
 
+    /// For MPC parties: registers an open execution, like `register_execution` does a
+    /// pre-registered one. See `CoordinatorAdmissionRPC::register_open_execution`.
+    pub async fn register_open_execution(
+        &self,
+        registration: OpenExecutionRegistration,
+    ) -> Result<(), CoordinatorError> {
+        CoordinatorAdmissionRPCClient::register_open_execution(self.rpc(), registration)
+            .await
+            .map_err(|error| CoordinatorError::JSONError(error.to_string()))
+    }
+
     /// For MPC parties: the identity bound to each slot of an open execution, by slot index,
-    /// once association has closed.
+    /// once every slot is bound.
     pub async fn get_client_admissions(&self) -> Result<Vec<ClientIdentity>, CoordinatorError> {
         CoordinatorAdmissionRPCClient::get_client_admissions(self.rpc(), self.execution_id)
             .await
