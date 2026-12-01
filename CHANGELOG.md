@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+Additive: existing registrations, RPC methods, wire formats and trait implementations are
+unchanged, and every execution registered as before is `AdmissionPolicy::PreRegistered`.
+
+### Added
+
+- Added open client admission for native mTLS clients: `AdmissionPolicy` (`PreRegistered`, `Open`), `OpenExecutionRegistration` and `ClientSlotSpec`, registered in-process with `CoordinatorRPCServerSharedBase::register_open_execution` and inspected with `admission_policy`. A client that is not an MPC party binds a free slot of an open execution, first come, first served, with the new `associate_client` RPC method until input collection begins; `InputCollection` (or `MPCExecution` without inputs) waits until every slot is bound, and binding the last slot releases a transition the parties already proposed.
+- Added the `CoordinatorAdmissionRPC` trait (`associate_client`, and the party-only `get_client_admissions`, served once association has closed), its error codes `CoordinatorAdmissionRPCError`, and `OffChainCoordinatorClient::associate_client` and `get_client_admissions`. `CoordinatorRPCServerConnectionBase` and `tests::fake_coord::CoordinatorConnection` serve it; other connection types opt in by merging it.
+- Added `run-coord --admission pre-registered|open` (default `pre-registered`). `open` requires `--one-off` and `--program`, takes the client slots from the program manifest, and refuses `--client-bindings`, `--output-clients` and `--n-inputs`.
+
+### Changed
+
+- `browser_bind_webauthn_identity` refuses open executions: browser clients are admitted only as identities named in a registration.
+
 ## 0.2.1 - 2026-11-02
 
 ### Added
