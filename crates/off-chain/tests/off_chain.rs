@@ -1624,6 +1624,7 @@ async fn open_admission_binds_unregistered_native_clients_to_free_slots() {
     );
     assert_refused(a.associate_client(Some(1)).await, "already bound");
 
+    assert_refused(node.get_client_admissions().await, "not bound yet");
     assert_refused(b.associate_client(Some(0)).await, "bound to another client");
     assert_refused(b.associate_client(Some(7)).await, "does not exist");
     let b_slot = b.associate_client(None).await.unwrap();
@@ -1631,7 +1632,11 @@ async fn open_admission_binds_unregistered_native_clients_to_free_slots() {
 
     assert_refused(c.associate_client(None).await, "Every client slot is bound");
     assert_refused(node.associate_client(None).await, "MPC parties");
-    assert_refused(node.get_client_admissions().await, "can still bind");
+    // A full table can no longer change, so parties may read it before association closes.
+    assert_eq!(
+        node.get_client_admissions().await.unwrap(),
+        vec![a_key.clone(), b_key.clone()]
+    );
     assert_refused(a.get_client_admissions().await, "Only parties");
 
     node.start_preprocessing().await.unwrap();
@@ -1798,4 +1803,45 @@ fn open_registration_is_checked_and_keeps_its_id() {
             min_output_shares: 1,
         })
         .is_err());
+}
+
+#[tokio::test]
+async fn parties_register_open_executions_over_rpc() {
+    stoffel_mpc_coordinator_shared::setup_test();
+    let node_cert = client_cert();
+    let node_key = node_cert.signing_key.public_key_raw().to_vec();
+    let execution_id = execution(0x65);
+    let state = HoneyBadgerCoordinatorRPCServerSharedBase::new(1, 0, vec![node_key]).unwrap();
+    let port = free_port();
+    let _server = HoneyBadgerOffChainCoordinatorServer::start_coord_from_cert(
+        state,
+        "127.0.0.1",
+        port,
+        0,
+        server_cert(),
+    )
+    .await
+    .unwrap();
+    let registration = OpenExecutionRegistration {
+        execution_id,
+        program_hash: [1; 32],
+        client_slots: vec![slot(1, 1)],
+        min_output_shares: 1,
+    };
+    let outsider =
+        start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, client_cert()).await;
+    assert_refused(
+        outsider.register_open_execution(registration.clone()).await,
+        "Only configured MPC parties",
+    );
+
+    let node = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 0, node_cert).await;
+    node.register_open_execution(registration.clone())
+        .await
+        .unwrap();
+    node.register_open_execution(registration)
+        .await
+        .expect("an identical re-registration from another party is a no-op");
+    let client = start_coord_client(execution_id, "127.0.0.1", port, 0, 1, 1, client_cert()).await;
+    assert_eq!(client.associate_client(None).await.unwrap().client_slot, 0);
 }
