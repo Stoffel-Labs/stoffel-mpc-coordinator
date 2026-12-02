@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
+use stoffel_mpc_coordinator_shared::self_signed_certs::ServerIdentityMode;
 use stoffel_mpc_coordinator_shared::{
     round_before, round_index, rpc::RPCServerHandle, Coordinator, CoordinatorError, ExecutionId,
     Round, ShareBound,
@@ -221,6 +222,7 @@ pub mod node_rpc {
     use std::collections::HashMap;
     use std::marker::PhantomData;
     use std::sync::Arc;
+    use stoffel_mpc_coordinator_shared::self_signed_certs::ServerIdentityMode;
     use stoffel_mpc_coordinator_shared::{
         rpc::RPCServerHandle, CoordinatorError, ExecutionId, NodeRPCError, ShareBound,
     };
@@ -270,6 +272,8 @@ pub mod node_rpc {
     }
 
     impl<F: FftField, S: ShareBound<F>> NodeRPCClient<F, S> {
+        /// Connects to every node, accepting any self-signed server certificate
+        /// ([`ServerIdentityMode::DevSelfSigned`]).
         pub async fn start_rpc_client_for_execution(
             n: usize,
             t: usize,
@@ -278,13 +282,36 @@ pub mod node_rpc {
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
         ) -> Result<Self, CoordinatorError> {
+            Self::start_rpc_client_for_execution_with_server_identity(
+                n,
+                t,
+                addrs,
+                execution_id,
+                cert_der,
+                key_der,
+                ServerIdentityMode::DevSelfSigned,
+            )
+            .await
+        }
+
+        /// Connects to every node, authenticating each server according to `server_identity`.
+        pub async fn start_rpc_client_for_execution_with_server_identity(
+            n: usize,
+            t: usize,
+            addrs: Vec<(String, u16)>,
+            execution_id: ExecutionId,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            server_identity: ServerIdentityMode,
+        ) -> Result<Self, CoordinatorError> {
             let node_rpcs: Vec<Client> =
                 futures_util::future::join_all(addrs.iter().map(|(addr, port)| {
-                    stoffel_mpc_coordinator_shared::self_signed_certs::setup_client(
+                    stoffel_mpc_coordinator_shared::self_signed_certs::setup_client_with_mode(
                         addr,
                         *port,
                         cert_der.clone(),
                         key_der.clone(),
+                        server_identity.clone(),
                     )
                 }))
                 .await
@@ -3485,6 +3512,8 @@ impl<C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection> OffChainCoordi
 }
 
 impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
+    /// Connects to the coordinator, accepting any self-signed server certificate
+    /// ([`ServerIdentityMode::DevSelfSigned`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn start_rpc_client_for_execution(
         addr: &str,
@@ -3496,11 +3525,39 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
         cert_der: Vec<u8>,
         key_der: Vec<u8>,
     ) -> Result<Self, CoordinatorError> {
-        let rpc_coord = stoffel_mpc_coordinator_shared::self_signed_certs::setup_client(
+        Self::start_rpc_client_for_execution_with_server_identity(
+            addr,
+            port,
+            t,
+            n_parties,
+            n_outputs,
+            execution_id,
+            cert_der,
+            key_der,
+            ServerIdentityMode::DevSelfSigned,
+        )
+        .await
+    }
+
+    /// Connects to the coordinator, authenticating the server according to `server_identity`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_rpc_client_for_execution_with_server_identity(
+        addr: &str,
+        port: u16,
+        t: u64,
+        n_parties: u64,
+        n_outputs: u64,
+        execution_id: ExecutionId,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        server_identity: ServerIdentityMode,
+    ) -> Result<Self, CoordinatorError> {
+        let rpc_coord = stoffel_mpc_coordinator_shared::self_signed_certs::setup_client_with_mode(
             addr,
             port,
             cert_der,
             key_der.clone(),
+            server_identity,
         )
         .await?;
 
