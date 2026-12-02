@@ -343,6 +343,8 @@ pub enum CoordinatorError {
     BindError(String),
     #[error("Failed to connect: {0}")]
     ConnectError(String),
+    #[error("Server did not authenticate as the pinned cohort identity: {0}")]
+    ServerIdentityError(String),
     #[error("TLS configuration error: {0}")]
     TlsConfigError(String),
 }
