@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
-use stoffel_mpc_coordinator_shared::self_signed_certs::ServerIdentityMode;
+use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 use stoffel_mpc_coordinator_shared::{
     round_before, round_index, rpc::RPCServerHandle, Coordinator, CoordinatorError, ExecutionId,
     Round, ShareBound,
@@ -222,7 +222,7 @@ pub mod node_rpc {
     use std::collections::HashMap;
     use std::marker::PhantomData;
     use std::sync::Arc;
-    use stoffel_mpc_coordinator_shared::self_signed_certs::ServerIdentityMode;
+    use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
     use stoffel_mpc_coordinator_shared::{
         rpc::RPCServerHandle, CoordinatorError, ExecutionId, NodeRPCError, ShareBound,
     };
@@ -273,7 +273,7 @@ pub mod node_rpc {
 
     impl<F: FftField, S: ShareBound<F>> NodeRPCClient<F, S> {
         /// Connects to every node, accepting any self-signed server certificate
-        /// ([`ServerIdentityMode::DevSelfSigned`]).
+        /// ([`CohortTrust::DevSelfSigned`]).
         pub async fn start_rpc_client_for_execution(
             n: usize,
             t: usize,
@@ -289,7 +289,7 @@ pub mod node_rpc {
                 execution_id,
                 cert_der,
                 key_der,
-                ServerIdentityMode::DevSelfSigned,
+                CohortTrust::DevSelfSigned,
             )
             .await
         }
@@ -302,7 +302,7 @@ pub mod node_rpc {
             execution_id: ExecutionId,
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
-            server_identity: ServerIdentityMode,
+            server_identity: CohortTrust,
         ) -> Result<Self, CoordinatorError> {
             let node_rpcs: Vec<Client> =
                 futures_util::future::join_all(addrs.iter().map(|(addr, port)| {
@@ -413,20 +413,44 @@ pub mod node_rpc {
     }
 
     impl NodeRPCServer {
+        /// Starts the native mTLS listener, accepting any self-signed client certificate
+        /// ([`CohortTrust::DevSelfSigned`]).
         pub async fn start(
             addr: &str,
             port: u16,
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
         ) -> Result<Self, CoordinatorError> {
+            Self::start_with_client_identity(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                CohortTrust::DevSelfSigned,
+            )
+            .await
+        }
+
+        /// Starts the native mTLS listener, authenticating client certificates according to
+        /// `client_identity`.
+        pub async fn start_with_client_identity(
+            addr: &str,
+            port: u16,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            client_identity: CohortTrust,
+        ) -> Result<Self, CoordinatorError> {
             let rpc_server_data = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
             let server_handle =
-                stoffel_mpc_coordinator_shared::rpc::start_coord::<NodeRPCServerImpl>(
+                stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<
+                    NodeRPCServerImpl,
+                >(
                     addr,
                     port,
                     cert_der,
                     key_der,
                     rpc_server_data.clone(),
+                    client_identity,
                 )
                 .await?;
             Ok(Self {
@@ -460,14 +484,47 @@ pub mod node_rpc {
             browser_key_pem: Vec<u8>,
             webauthn_rp_id: &str,
         ) -> Result<Self, CoordinatorError> {
+            Self::start_with_browser_tls_and_client_identity(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                browser_addr,
+                browser_port,
+                browser_cert_chain_pem,
+                browser_key_pem,
+                webauthn_rp_id,
+                CohortTrust::DevSelfSigned,
+            )
+            .await
+        }
+
+        /// Like [`Self::start_with_browser_tls`], authenticating the native listener's client
+        /// certificates according to `client_identity`. The browser listener is unaffected.
+        #[allow(clippy::too_many_arguments)]
+        pub async fn start_with_browser_tls_and_client_identity(
+            addr: &str,
+            port: u16,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            browser_addr: &str,
+            browser_port: u16,
+            browser_cert_chain_pem: Vec<u8>,
+            browser_key_pem: Vec<u8>,
+            webauthn_rp_id: &str,
+            client_identity: CohortTrust,
+        ) -> Result<Self, CoordinatorError> {
             let rpc_server_data = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
             let server_handle =
-                stoffel_mpc_coordinator_shared::rpc::start_coord::<NodeRPCServerImpl>(
+                stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<
+                    NodeRPCServerImpl,
+                >(
                     addr,
                     port,
                     cert_der,
                     key_der,
                     rpc_server_data.clone(),
+                    client_identity,
                 )
                 .await?;
             let browser_handle = stoffel_mpc_coordinator_shared::rpc::start_coord_browser_tls(
@@ -493,7 +550,30 @@ pub mod node_rpc {
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
         ) -> Result<Self, CoordinatorError> {
-            let server = Self::start(addr, port, cert_der, key_der).await?;
+            Self::start_for_execution_with_client_identity(
+                addr,
+                port,
+                execution_id,
+                cert_der,
+                key_der,
+                CohortTrust::DevSelfSigned,
+            )
+            .await
+        }
+
+        /// Like [`Self::start_for_execution`], authenticating client certificates according to
+        /// `client_identity`.
+        pub async fn start_for_execution_with_client_identity(
+            addr: &str,
+            port: u16,
+            execution_id: ExecutionId,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            client_identity: CohortTrust,
+        ) -> Result<Self, CoordinatorError> {
+            let server =
+                Self::start_with_client_identity(addr, port, cert_der, key_der, client_identity)
+                    .await?;
             server.register_execution(execution_id).await?;
             Ok(server)
         }
@@ -3349,23 +3429,50 @@ impl<C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection> OffChainCoordi
         .await
     }
 
+    /// Starts the native mTLS listener, accepting any self-signed client certificate
+    /// ([`CohortTrust::DevSelfSigned`]).
     pub async fn start_coord(
+        shared: C::Internal,
+        addr: &str,
+        port: u16,
+        t: u64,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+    ) -> Result<Self, CoordinatorError> {
+        Self::start_coord_with_client_identity(
+            shared,
+            addr,
+            port,
+            t,
+            cert_der,
+            key_der,
+            CohortTrust::DevSelfSigned,
+        )
+        .await
+    }
+
+    /// Starts the native mTLS listener, authenticating client certificates (clients and parties)
+    /// according to `client_identity`.
+    pub async fn start_coord_with_client_identity(
         shared: C::Internal,
         addr: &str,
         port: u16,
         _t: u64,
         cert_der: Vec<u8>,
         key_der: Vec<u8>,
+        client_identity: CohortTrust,
     ) -> Result<Self, CoordinatorError> {
         let rpc_server_data = Arc::new(Mutex::new(shared));
-        let server_handle = stoffel_mpc_coordinator_shared::rpc::start_coord::<C>(
-            addr,
-            port,
-            cert_der,
-            key_der,
-            rpc_server_data.clone(),
-        )
-        .await?;
+        let server_handle =
+            stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<C>(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                rpc_server_data.clone(),
+                client_identity,
+            )
+            .await?;
         Ok(Self {
             addr: String::from(addr),
             server_handle,
@@ -3408,15 +3515,56 @@ impl<C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection> OffChainCoordi
             Internal = CoordinatorRPCServerSharedBase,
         >,
     {
-        let rpc_server_data = Arc::new(Mutex::new(shared));
-        let server_handle = stoffel_mpc_coordinator_shared::rpc::start_coord::<C>(
+        Self::start_coord_with_browser_tls_and_client_identity(
+            shared,
             addr,
             port,
             cert_der,
             key_der,
-            rpc_server_data.clone(),
+            browser_addr,
+            browser_port,
+            browser_cert_chain_pem,
+            browser_key_pem,
+            webauthn_rp_id,
+            client_credential_id_dirs,
+            CohortTrust::DevSelfSigned,
         )
-        .await?;
+        .await
+    }
+
+    /// Like [`Self::start_coord_with_browser_tls`], authenticating the native listener's client
+    /// certificates according to `client_identity`. The browser listener is unaffected.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_coord_with_browser_tls_and_client_identity(
+        shared: CoordinatorRPCServerSharedBase,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        browser_addr: &str,
+        browser_port: u16,
+        browser_cert_chain_pem: Vec<u8>,
+        browser_key_pem: Vec<u8>,
+        webauthn_rp_id: &str,
+        client_credential_id_dirs: Option<(&std::path::Path, &std::path::Path)>,
+        client_identity: CohortTrust,
+    ) -> Result<Self, CoordinatorError>
+    where
+        C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection<
+            Internal = CoordinatorRPCServerSharedBase,
+        >,
+    {
+        let rpc_server_data = Arc::new(Mutex::new(shared));
+        let server_handle =
+            stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<C>(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                rpc_server_data.clone(),
+                client_identity,
+            )
+            .await?;
         let browser_handle = stoffel_mpc_coordinator_shared::rpc::start_coord_browser_tls(
             browser_addr,
             browser_port,
@@ -3461,15 +3609,48 @@ impl<C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection> OffChainCoordi
             Internal = CoordinatorRPCServerSharedBase,
         >,
     {
-        let rpc_server_data = Arc::new(Mutex::new(shared));
-        let server_handle = stoffel_mpc_coordinator_shared::rpc::start_coord::<C>(
+        Self::start_coord_one_off_with_client_identity(
+            shared,
             addr,
             port,
             cert_der,
             key_der,
-            rpc_server_data.clone(),
+            shutdown_requested,
+            shutdown,
+            CohortTrust::DevSelfSigned,
         )
-        .await?;
+        .await
+    }
+
+    /// Like [`Self::start_coord_one_off`], authenticating client certificates according to
+    /// `client_identity`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_coord_one_off_with_client_identity(
+        shared: C::Internal,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        shutdown_requested: oneshot::Receiver<()>,
+        shutdown: OneOffShutdownConfig,
+        client_identity: CohortTrust,
+    ) -> Result<(), CoordinatorError>
+    where
+        C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection<
+            Internal = CoordinatorRPCServerSharedBase,
+        >,
+    {
+        let rpc_server_data = Arc::new(Mutex::new(shared));
+        let server_handle =
+            stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<C>(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                rpc_server_data.clone(),
+                client_identity,
+            )
+            .await?;
 
         let _ = shutdown_requested.await;
 
@@ -3513,7 +3694,7 @@ impl<C: stoffel_mpc_coordinator_shared::rpc::RPCServerConnection> OffChainCoordi
 
 impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
     /// Connects to the coordinator, accepting any self-signed server certificate
-    /// ([`ServerIdentityMode::DevSelfSigned`]).
+    /// ([`CohortTrust::DevSelfSigned`]).
     #[allow(clippy::too_many_arguments)]
     pub async fn start_rpc_client_for_execution(
         addr: &str,
@@ -3534,7 +3715,7 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
             execution_id,
             cert_der,
             key_der,
-            ServerIdentityMode::DevSelfSigned,
+            CohortTrust::DevSelfSigned,
         )
         .await
     }
@@ -3550,7 +3731,7 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
         execution_id: ExecutionId,
         cert_der: Vec<u8>,
         key_der: Vec<u8>,
-        server_identity: ServerIdentityMode,
+        server_identity: CohortTrust,
     ) -> Result<Self, CoordinatorError> {
         let rpc_coord = stoffel_mpc_coordinator_shared::self_signed_certs::setup_client_with_mode(
             addr,
