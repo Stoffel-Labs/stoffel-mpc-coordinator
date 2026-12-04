@@ -8,6 +8,7 @@ use stoffel_mpc_coordinator_off_chain::{
     OpenExecutionRegistration, DEFAULT_ONE_OFF_SHUTDOWN_GRACE,
 };
 use stoffel_mpc_coordinator_shared::rpc::RPCServerConnection;
+use stoffel_mpc_coordinator_shared::self_signed_certs::{parse_ca_root, CohortTrust};
 use stoffel_mpc_coordinator_shared::{CoordinatorError, ExecutionId};
 use stoffel_vm_types::compiled_binary::{ClientIoManifest, ClientIoSchema, MpcBackend};
 use x509_parser::prelude::*;
@@ -135,6 +136,42 @@ struct Args {
     /// raw `credential.rawId` bytes) - see --client-cert-dir.
     #[arg(long, requires = "browser_addr")]
     client_credential_id_dir: Option<String>,
+
+    /// Pinned cohort CA root certificate (PEM or DER). The native mTLS listener then accepts
+    /// only client certificates (clients and MPC parties) issued under this root. Required when
+    /// --addr is not a loopback address, unless --allow-self-signed-cohort is given.
+    #[arg(long, conflicts_with = "allow_self_signed_cohort")]
+    cohort_ca_root: Option<String>,
+
+    /// Accept any self-signed client certificate on the native mTLS listener. Verifies nothing
+    /// beyond key possession; local development only. Implied when --addr is a loopback address
+    /// and --cohort-ca-root is not given.
+    #[arg(long)]
+    allow_self_signed_cohort: bool,
+}
+
+/// Resolves how the native listener authenticates client certificates.
+fn client_identity_mode(args: &Args) -> Result<CohortTrust, String> {
+    if let Some(path) = &args.cohort_ca_root {
+        let bytes = fs::read(path).map_err(|e| format!("read --cohort-ca-root {path}: {e}"))?;
+        let root = parse_ca_root(&bytes).map_err(|e| format!("--cohort-ca-root {path}: {e}"))?;
+        return Ok(CohortTrust::PinnedRoot(root));
+    }
+    if args.allow_self_signed_cohort || is_loopback_host(&args.addr) {
+        return Ok(CohortTrust::DevSelfSigned);
+    }
+    Err(format!(
+        "listening on non-loopback address '{}' requires --cohort-ca-root <path> to authenticate \
+         client certificates (or --allow-self-signed-cohort for local development only)",
+        args.addr
+    ))
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn parse_nonzero_execution_id(value: &str) -> Result<ExecutionId, String> {
@@ -273,6 +310,7 @@ struct BrowserTls {
     client_credential_id_dirs: Option<(String, String)>,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_coord<C>(
     server_state: CoordinatorRPCServerSharedBase,
     addr: &str,
@@ -281,6 +319,7 @@ async fn run_coord<C>(
     server_cert_der: Vec<u8>,
     server_key_der: Vec<u8>,
     browser_tls: Option<BrowserTls>,
+    client_identity: CohortTrust,
 ) where
     C: RPCServerConnection<Internal = CoordinatorRPCServerSharedBase>,
 {
@@ -294,7 +333,7 @@ async fn run_coord<C>(
                     )
                 },
             );
-            OffChainCoordinatorServer::<C>::start_coord_with_browser_tls(
+            OffChainCoordinatorServer::<C>::start_coord_with_browser_tls_and_client_identity(
                 server_state,
                 addr,
                 port,
@@ -306,17 +345,19 @@ async fn run_coord<C>(
                 browser_tls.key_pem,
                 &browser_tls.webauthn_rp_id,
                 client_credential_id_dirs,
+                client_identity,
             )
             .await
             .expect("failed to start coordinator")
         }
-        None => OffChainCoordinatorServer::<C>::start_coord(
+        None => OffChainCoordinatorServer::<C>::start_coord_with_client_identity(
             server_state,
             addr,
             port,
             t,
             server_cert_der,
             server_key_der,
+            client_identity,
         )
         .await
         .expect("failed to start coordinator"),
@@ -329,6 +370,7 @@ async fn run_coord<C>(
 /// Runs the coordinator for exactly `execution_id`, exiting once a party explicitly requests it
 /// via the `request_shutdown` RPC method (stoffel-run's `--one-off` bootnode does this after it
 /// has itself confirmed the execution reached ProgramFinished).
+#[allow(clippy::too_many_arguments)]
 async fn run_coord_one_off<C>(
     mut server_state: CoordinatorRPCServerSharedBase,
     addr: &str,
@@ -337,6 +379,7 @@ async fn run_coord_one_off<C>(
     server_key_der: Vec<u8>,
     execution_id: ExecutionId,
     shutdown_grace: std::time::Duration,
+    client_identity: CohortTrust,
 ) where
     C: RPCServerConnection<Internal = CoordinatorRPCServerSharedBase>,
 {
@@ -348,7 +391,7 @@ async fn run_coord_one_off<C>(
         "Listening on {}:{} (one-off execution {})",
         addr, port, execution_id
     );
-    OffChainCoordinatorServer::<C>::start_coord_one_off(
+    OffChainCoordinatorServer::<C>::start_coord_one_off_with_client_identity(
         server_state,
         addr,
         port,
@@ -359,6 +402,7 @@ async fn run_coord_one_off<C>(
             execution_id,
             grace: shutdown_grace,
         },
+        client_identity,
     )
     .await
     .expect("failed to run coordinator");
@@ -377,6 +421,10 @@ async fn main() {
         .expect("Failed to install default crypto provider");
 
     let args = Args::parse();
+    let client_identity = client_identity_mode(&args).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(2);
+    });
 
     let n = args.n;
     let t = args.t;
@@ -583,6 +631,7 @@ async fn main() {
                 server_key_der,
                 execution_id,
                 std::time::Duration::from_secs(args.one_off_shutdown_grace_secs),
+                client_identity,
             )
             .await;
         }
@@ -595,6 +644,7 @@ async fn main() {
                 server_cert_der,
                 server_key_der,
                 browser_tls,
+                client_identity,
             )
             .await;
         }
@@ -700,6 +750,59 @@ mod tests {
         let args = Args::try_parse_from(base.into_iter().chain(["--admission", "open"])).unwrap();
         assert_eq!(args.admission, Admission::Open);
         assert!(Args::try_parse_from(base.into_iter().chain(["--admission", "invite"])).is_err());
+    }
+
+    #[test]
+    fn cohort_trust_flags_require_a_choice_off_loopback() {
+        let base = [
+            "run-coord",
+            "--initial-mpc-nodes",
+            "n.der",
+            "--server-cert",
+            "c",
+            "--server-key",
+            "k",
+            "--n",
+            "1",
+            "--t",
+            "0",
+        ];
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(base.iter().chain(extra.iter()).copied()).unwrap()
+        };
+
+        // Loopback (the default --addr) implies DevSelfSigned.
+        assert!(matches!(
+            client_identity_mode(&parse(&[])),
+            Ok(CohortTrust::DevSelfSigned)
+        ));
+        // A non-loopback bind must choose explicitly.
+        let error = client_identity_mode(&parse(&["--addr", "0.0.0.0"])).unwrap_err();
+        assert!(error.contains("--cohort-ca-root"), "{error}");
+        assert!(matches!(
+            client_identity_mode(&parse(&["--addr", "0.0.0.0", "--allow-self-signed-cohort"])),
+            Ok(CohortTrust::DevSelfSigned)
+        ));
+
+        let root =
+            std::env::temp_dir().join(format!("run-coord-cohort-root-{}.der", std::process::id()));
+        std::fs::write(&root, [0x30, 0x00]).unwrap();
+        let root = root.to_str().unwrap();
+        assert!(matches!(
+            client_identity_mode(&parse(&["--addr", "0.0.0.0", "--cohort-ca-root", root])),
+            Ok(CohortTrust::PinnedRoot(_))
+        ));
+        let error = client_identity_mode(&parse(&["--cohort-ca-root", "/nonexistent/root.pem"]))
+            .unwrap_err();
+        assert!(error.contains("/nonexistent/root.pem"), "{error}");
+
+        // The two flags are mutually exclusive.
+        assert!(Args::try_parse_from(base.iter().copied().chain([
+            "--cohort-ca-root",
+            root,
+            "--allow-self-signed-cohort",
+        ]))
+        .is_err());
     }
 
     #[test]
