@@ -149,6 +149,7 @@ fn request(
 ) -> ExecutionRequest {
     ExecutionRequest {
         program_hash: [1; 32],
+        storage: None,
         entry: "main".to_string(),
         client_slots: ClientSlotTable::new(slots),
         admission,
@@ -5268,6 +5269,66 @@ async fn a_coordinator_with_no_operator_accepts_no_submission() {
             .is_err(),
         "a refused submission registered nothing"
     );
+}
+
+#[tokio::test]
+async fn durable_storage_catalog_is_operator_only_and_publishes_the_scope() {
+    use stoffel_mpc_coordinator_off_chain::{DurableStorage, StorageScope};
+
+    stoffel_mpc_coordinator_shared::setup_test();
+    let directory = tempfile::tempdir().unwrap();
+    let nodes = node_certs(4);
+    let coordinator = server_cert();
+    let operator = client_cert();
+    let port = free_port();
+    let state = CoordinatorRPCServerSharedBase::new(roster_of(1, &nodes), spki_of(&coordinator))
+        .with_operators(vec![caller_identity(operator.cert.der()).unwrap()])
+        .with_storage_catalog(directory.path().join("storage.redb"))
+        .unwrap();
+    let _server = start_coordinator(state, port, &coordinator).await;
+    let node = node_link(&nodes[0], port, &coordinator).await;
+    let mut stream = node.subscribe_executions().await.unwrap();
+    expect_snapshot_complete(&mut stream).await;
+    let operator_link = client_link(&operator, port, &coordinator).await;
+    let mut request = empty_request();
+    let storage = DurableStorage {
+        tenant_id: [7; 32],
+        storage_instance_id: Some([8; 32]),
+    };
+    request.storage = Some(storage);
+    let submitted = operator_link
+        .submit_execution(request.clone())
+        .await
+        .unwrap();
+    let notice = next_notice(&mut stream).await;
+    let ExecutionNotice::Prepare(published) = notice else {
+        panic!("expected Prepare");
+    };
+    assert_eq!(published.registration.execution_id, submitted.execution_id);
+    assert_eq!(published.registration.request.storage, Some(storage));
+    let scope = StorageScope {
+        program_hash: request.program_hash,
+        storage,
+    };
+    operator_link.submit_execution(request).await.unwrap();
+    assert_eq!(
+        operator_link.list_storage_scopes(None).await.unwrap(),
+        vec![scope]
+    );
+    assert!(operator_link
+        .list_storage_scopes(Some(scope))
+        .await
+        .unwrap()
+        .is_empty());
+    for link in [node, client_link(&client_cert(), port, &coordinator).await] {
+        assert!(matches!(
+            link.list_storage_scopes(None).await.unwrap_err(),
+            CoordinatorError::Refused {
+                refusal: RpcRefusal::NotOperator,
+                ..
+            }
+        ));
+    }
 }
 
 #[tokio::test]

@@ -532,6 +532,8 @@ pub enum CoordinatorError {
     DecryptionError,
     #[error("JSON error: {0}")]
     JSONError(String),
+    #[error("Standing storage catalog: {0}")]
+    StorageCatalog(String),
     #[error("Subscription error: {0}")]
     SubscriptionError(String),
     #[error("Parsing an encapsulated key failed")]
