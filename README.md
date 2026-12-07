@@ -44,6 +44,12 @@ band.
 
 `--entry` names the function a node calls in the compiled program, and defaults to `main`.
 
+For durable standing storage, pass `--storage-catalog <path>` on a persistent
+volume. The coordinator records each tenant, program build, and optional storage
+instance before publishing the execution. The authenticated operators can read
+the catalog through the paginated `list_storage_scopes` RPC. Values and secret
+shares remain in each party's local storage.
+
 With `--program`, the client slots come from the program's IO manifest (its `client_slot`s must be
 `0..k`), and the registration hash is `program_hash_of` the program bytes; `--hash <64-hex>`
 registers a hash instead, with the slots given as `--client-io <inputs>:<outputs>,…`.

@@ -27,6 +27,7 @@ jsonrpsee = { workspace = true }
 p256 = { workspace = true }
 rand = { workspace = true }
 rcgen = { workspace = true }
+redb = "=2.6.3"
 serde = { workspace = true }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "sync", "time"] }
@@ -40,6 +41,7 @@ stoffelmpc-mpc = { workspace = true }
 ark-ec = { workspace = true }
 hex = { workspace = true }
 rustls = { workspace = true }
+tempfile = "=3.27.0"
 tokio-rustls = { workspace = true }
 url = { workspace = true }
 

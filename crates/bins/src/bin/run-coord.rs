@@ -73,6 +73,10 @@ struct Args {
     #[arg(long, value_delimiter = ',', num_args = 1..)]
     operator_certs: Vec<String>,
 
+    /// Durable scope catalog file. Required to admit executions using durable storage.
+    #[arg(long)]
+    storage_catalog: Option<std::path::PathBuf>,
+
     /// The corruption threshold of the node roster.
     #[arg(long)]
     t: u64,
@@ -367,6 +371,7 @@ fn request_from_args(
     };
 
     let request = ExecutionRequest {
+        storage: None,
         program_hash,
         entry: args.entry.clone(),
         client_slots,
@@ -394,6 +399,9 @@ async fn run(args: Args) -> Result<(), RunCoordError> {
     );
     let mut state =
         CoordinatorRPCServerSharedBase::new(node_roster, server_spki).with_operators(operators);
+    if let Some(path) = &args.storage_catalog {
+        state = state.with_storage_catalog(path)?;
+    }
     let registered = state.register_execution(request)?;
     let execution_id = registered.execution_id;
     println!(

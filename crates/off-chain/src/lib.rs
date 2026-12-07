@@ -1,4 +1,7 @@
+mod storage_catalog;
 pub mod tests;
+use storage_catalog::StorageCatalog;
+pub use storage_catalog::{DurableStorage, StorageScope, STORAGE_SCOPE_PAGE_SIZE};
 
 use ark_ff::FftField;
 use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
@@ -138,6 +141,9 @@ pub struct ExecutionRequest {
     pub admission: AdmissionPolicy,
     /// Required under `Open`, optional under `PreRegistered`.
     pub deadlines: Option<ExecutionDeadlines>,
+    /// Durable LocalStorage for a standing execution, when selected by the operator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage: Option<DurableStorage>,
 }
 
 impl ExecutionRequest {
@@ -1409,6 +1415,13 @@ pub trait CoordinatorRPCBase {
     #[method(name = "submit_execution")]
     async fn submit_execution(&self, request: ExecutionRequest) -> RpcResult<RegisteredExecution>;
 
+    /// List durable scopes in catalog order, starting after the given row. Operators only.
+    #[method(name = "list_storage_scopes")]
+    async fn list_storage_scopes(
+        &self,
+        after: Option<StorageScope>,
+    ) -> RpcResult<Vec<StorageScope>>;
+
     /// Ask this coordinator to stop an execution it is running. Operators only.
     ///
     /// The execution is marked aborted while its nodes are still running it and a
@@ -2052,6 +2065,7 @@ pub struct CoordinatorRPCServerSharedBase {
     /// default: a coordinator that was given no operator certificate accepts no submission, so
     /// forgetting to configure one is a refusal rather than an open door.
     operators: Vec<ClientIdentity>,
+    storage_catalog: Option<StorageCatalog>,
 }
 
 /// One published `ExecutionNotice`, serialized once and kept in the backlog under its sequence
@@ -2470,6 +2484,7 @@ impl CoordinatorRPCServerSharedBase {
             publications: VecDeque::new(),
             execution_sinks: ParkedSinks::default(),
             operators: Vec::new(),
+            storage_catalog: None,
         }
     }
 
@@ -2481,6 +2496,15 @@ impl CoordinatorRPCServerSharedBase {
     pub fn with_operators(mut self, operators: Vec<ClientIdentity>) -> Self {
         self.operators = operators;
         self
+    }
+
+    /// Persist the scopes admitted by this coordinator across restarts.
+    pub fn with_storage_catalog(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, CoordinatorError> {
+        self.storage_catalog = Some(StorageCatalog::open(path.as_ref())?);
+        Ok(self)
     }
 
     /// A coordinator serving one execution, minted from `request`.
@@ -2612,23 +2636,50 @@ impl CoordinatorRPCServerSharedBase {
             return Err(RegistrationError::ConflictingRegistration { execution_id }.into());
         }
         registration.validate(UnixSeconds::now())?;
+        let durable_scope = if let Some(storage) = registration.request.storage {
+            storage.validate()?;
+            if registration.request.admission == AdmissionPolicy::Open {
+                return Err(CoordinatorError::StorageCatalog(
+                    "durable storage requires a pre-registered execution".into(),
+                ));
+            }
+            Some((
+                self.storage_catalog.as_ref().ok_or_else(|| {
+                    CoordinatorError::StorageCatalog("configure a storage catalog first".into())
+                })?,
+                StorageScope {
+                    program_hash: registration.request.program_hash,
+                    storage,
+                },
+            ))
+        } else {
+            None
+        };
+
+        // Own the candidate before writing the scope, so a capacity refusal leaves no row.
+        let mut evictable = None;
 
         if self.executions.len() >= DEFAULT_MAX_CONCURRENT_EXECUTIONS {
             // Healthy stragglers need the completed round history until they have also reached
             // ProgramFinished. Keep that history during normal operation, and only compact a
             // quorum-retired or aborted execution when its slot is actually needed.
             let retirement_quorum = self.retirement_quorum();
-            let evictable = self.executions.iter().find_map(|(candidate, execution)| {
+            evictable = self.executions.iter().find_map(|(candidate, execution)| {
                 (execution.aborted.is_some()
                     || execution.retirement_acks.len() >= retirement_quorum)
                     .then_some(*candidate)
             });
-            let Some(evicted) = evictable else {
+            if evictable.is_none() {
                 return Err(RegistrationError::ExecutionCapacityReached {
                     capacity: DEFAULT_MAX_CONCURRENT_EXECUTIONS as u64,
                 }
                 .into());
-            };
+            }
+        }
+        if let Some((catalog, scope)) = durable_scope {
+            catalog.record(scope)?;
+        }
+        if let Some(evicted) = evictable {
             if let Some(execution) = self.remove_execution(evicted) {
                 self.retired.seal(evicted, execution.retirement_acks);
             }
@@ -3550,6 +3601,25 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                     other.to_string(),
                 ),
             })
+    }
+
+    async fn list_storage_scopes(
+        &self,
+        after: Option<StorageScope>,
+    ) -> RpcResult<Vec<StorageScope>> {
+        let shared = self.d.lock().await;
+        if !shared.operators.contains(&self.id) {
+            return Err(not_operator("list storage scopes"));
+        }
+        let unavailable = |message: String| {
+            ErrorObjectOwned::owned(ErrorCode::InternalError.code(), message, None::<()>)
+        };
+        shared
+            .storage_catalog
+            .as_ref()
+            .ok_or_else(|| unavailable("configure a storage catalog first".into()))?
+            .list(after)
+            .map_err(|error| unavailable(error.to_string()))
     }
 
     async fn abort_execution(&self, execution_id: ExecutionId) -> RpcResult<()> {
@@ -4476,6 +4546,16 @@ impl CoordinatorLink {
         request: ExecutionRequest,
     ) -> Result<RegisteredExecution, CoordinatorError> {
         CoordinatorRPCBaseClient::submit_execution(&self.rpc, request)
+            .await
+            .map_err(|error| decode_client_error(ExecutionId::from_bytes([0; 32]), error))
+    }
+
+    /// Query historical durable storage admissions with the operator's pinned mTLS link.
+    pub async fn list_storage_scopes(
+        &self,
+        after: Option<StorageScope>,
+    ) -> Result<Vec<StorageScope>, CoordinatorError> {
+        CoordinatorRPCBaseClient::list_storage_scopes(&self.rpc, after)
             .await
             .map_err(|error| decode_client_error(ExecutionId::from_bytes([0; 32]), error))
     }
