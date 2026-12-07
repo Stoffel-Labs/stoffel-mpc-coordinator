@@ -2335,6 +2335,7 @@ mod tests {
             .register_execution_at(
                 execution_id(),
                 ExecutionRequest {
+                    storage: None,
                     program_hash: [1; 32],
                     entry: "main".to_string(),
                     client_slots: ClientSlotTable::new(slots),
