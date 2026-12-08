@@ -755,13 +755,13 @@ pub mod node_rpc {
     }
 
     impl NodeRPCServerInternal {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 executions: HashMap::new(),
             }
         }
 
-        fn register_execution(
+        pub(crate) fn register_execution(
             &mut self,
             execution_id: ExecutionId,
         ) -> Result<(), CoordinatorError> {
