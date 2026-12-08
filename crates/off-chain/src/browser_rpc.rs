@@ -2849,4 +2849,23 @@ mod tests {
         assert_eq!(client_identity, uncompressed_public_key(&voter));
         assert!(response.get("client_association").is_none());
     }
+
+    /// A bind produced by the browser client library itself (`WebauthnSession.signOpenBind`, run
+    /// under Node's WebCrypto for execution id `[7; 32]`), so the challenge layout and the
+    /// signature encoding on both sides cannot drift apart unnoticed.
+    #[tokio::test]
+    async fn open_bind_accepts_a_bind_signed_by_the_browser_client() {
+        let shared = open_coordinator(voter_slots(1));
+        let methods = coordinator_browser_methods(shared, TEST_RP_ID, None).await;
+        let params = serde_json::json!({
+            "execution_id": execution_id().as_bytes(),
+            "ecdsa_public_key": [4, 238, 101, 127, 232, 224, 34, 224, 133, 1, 156, 23, 63, 93, 145, 212, 99, 252, 114, 137, 101, 162, 123, 220, 159, 174, 81, 78, 108, 233, 129, 32, 94, 228, 154, 89, 89, 232, 64, 105, 54, 95, 241, 80, 112, 126, 125, 65, 186, 242, 173, 101, 184, 180, 130, 79, 240, 61, 234, 54, 205, 190, 254, 101, 228],
+            "ecdh_public_key": [4, 111, 59, 52, 143, 57, 47, 197, 210, 143, 133, 81, 133, 2, 144, 1, 120, 75, 68, 242, 46, 15, 106, 29, 178, 21, 93, 109, 12, 167, 124, 28, 164, 235, 255, 35, 138, 139, 188, 60, 77, 2, 80, 209, 191, 209, 93, 158, 199, 68, 205, 158, 138, 198, 125, 234, 151, 34, 55, 178, 137, 191, 199, 170, 226],
+            "signature": [49, 4, 35, 131, 133, 197, 243, 101, 22, 104, 24, 169, 95, 54, 9, 126, 92, 186, 209, 36, 23, 231, 34, 105, 244, 145, 190, 220, 45, 5, 96, 92, 206, 66, 130, 197, 105, 128, 108, 6, 41, 244, 6, 234, 189, 215, 243, 209, 180, 42, 145, 219, 129, 202, 212, 100, 34, 223, 29, 95, 194, 128, 112, 0],
+        });
+        let response = call_open_bind(&methods, params)
+            .await
+            .expect("the browser client's own bind verifies");
+        assert_eq!(response["client_association"]["client_slot"], 0);
+    }
 }
