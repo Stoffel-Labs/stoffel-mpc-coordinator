@@ -149,10 +149,12 @@ cargo run --bin run-coord -- \
 ```
 
 `--admission open` requires `--one-off` and `--program`, and refuses `--client-bindings`,
-`--output-clients` and `--n-inputs`. Browser clients cannot join an open execution: they are only
-ever admitted as identities named in a registration. Use open admission only where reaching the
-coordinator is already access-controlled, since anyone who completes an mTLS handshake with it can
-bind every slot.
+`--output-clients` and `--n-inputs`. Native clients and browser clients can both join an open
+execution, in any mix: a native client with any certificate (`associate_client`), a browser with
+the key it generated for its session (`browser_bind_open_identity`, see
+[Browser clients](#browser-clients)). Use open admission only where reaching the coordinator is
+already access-controlled, since anyone who completes an mTLS handshake with it, or reaches its
+browser listener, can bind every slot.
 
 ### Browser listener
 
@@ -273,7 +275,7 @@ Key behaviors:
 - **Mask-share distribution**: each MPC node runs a `node_rpc::NodeRPCServer`. After learning a client's reserved index from the coordinator, the node delivers its mask share to the client over a dedicated WebSocket subscription authenticated by mTLS. The client collects `min_shares(t)` shares and reconstructs the mask locally.
 - **Output distribution**: MPC nodes HPKE-encrypt their output shares under the client's P-256 public key and call `send_output_shares`. Once the execution's `min_output_shares` (`min_shares(t)` of its backend) have arrived at the coordinator, they are forwarded to the client's `obtain_output_shares` subscription.
 - **Bound VM IO layout**: `.stflb` bytecode can carry a client IO manifest built from `ClientStore.take_share*` and client-output calls. Off-chain startup binds VM `client_slot` values to certificate public keys, derives input-mask capacity from bound input counts, and authorizes output clients from bound output counts. Scalar IO types stay with the SDK/VM manifest and are not interpreted by the coordinator. On-chain contracts/events do not yet carry this layout metadata; equivalent Solidity support is deferred.
-- **Client admission**: an execution is either `AdmissionPolicy::PreRegistered`, with every client named in its `ExecutionRegistration` (the only kind `register_execution` creates), or `AdmissionPolicy::Open`, registered from an `OpenExecutionRegistration` that fixes only the client slots, in-process with `CoordinatorRPCServerSharedBase::register_open_execution` or by an MPC party with the `register_open_execution` RPC method. In an open execution, native clients bind slots with `associate_client` (`CoordinatorAdmissionRPC`) until input collection begins; `InputCollection` (or, without inputs, `MPCExecution`) waits until every slot is bound, and MPC parties read the bound identities, by slot, with `get_client_admissions` once every slot is bound. Browser clients cannot bind open-execution slots.
+- **Client admission**: an execution is either `AdmissionPolicy::PreRegistered`, with every client named in its `ExecutionRegistration` (the only kind `register_execution` creates), or `AdmissionPolicy::Open`, registered from an `OpenExecutionRegistration` that fixes only the client slots, in-process with `CoordinatorRPCServerSharedBase::register_open_execution` or by an MPC party with the `register_open_execution` RPC method. In an open execution, native clients bind slots with `associate_client` (`CoordinatorAdmissionRPC`) until input collection begins; `InputCollection` (or, without inputs, `MPCExecution`) waits until every slot is bound, and MPC parties read the bound identities, by slot, with `get_client_admissions` once every slot is bound. Browser clients bind open-execution slots with `browser_bind_open_identity`.
 - **Authentication**: all native connections use mutual TLS. The client's identity is the raw public key (the certificate's `subjectPublicKey` bytes), used consistently towards both the coordinator and node RPC servers.
 - **Late-subscriber safety**: the coordinator keeps each execution's event history and replays it to subscribers that join after events have fired.
 - **One-off shutdown**: `request_shutdown` lets the designated party stop a one-off coordinator after it has confirmed the execution finished; standing coordinators reject it.
@@ -288,6 +290,16 @@ with an ephemeral P-256 key and carry a timestamp and a random nonce for replay 
 ephemeral key is bound to a registered client identity through a WebAuthn ceremony
 (`browser_bind_webauthn_identity`), after which the browser acts with the same `ClientIdentity`
 as a native client. MPC nodes expose corresponding browser methods for mask-share delivery.
+
+An open-admission execution names no identities, so a browser joins it without a passkey:
+`browser_bind_open_identity` makes the browser's session ECDSA key (an uncompressed P-256 point)
+its identity and binds it to a free client slot, or to `client_slot` when given, exactly as
+`associate_client` does for a native client. The request is signed by that key over
+`SHA-256("stoffel-browser-open-bind-v1" || execution_id || ecdsa_public_key || ecdh_public_key)`;
+this shows only that the caller holds the key, not who it is. The browser then binds the same
+session to each MPC node with that node's `browser_bind_open_identity`. A pre-registered
+execution refuses `browser_bind_open_identity`, and an open one refuses
+`browser_bind_webauthn_identity`.
 
 ### Extending the coordinator
 
