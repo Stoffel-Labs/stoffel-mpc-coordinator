@@ -1312,7 +1312,7 @@ async fn end_to_end_fake_coord() {
 }
 
 #[tokio::test]
-async fn output_waiters_receive_exactly_one_threshold_snapshot() {
+async fn output_waiters_receive_threshold_and_later_share_snapshots() {
     stoffel_mpc_coordinator_shared::setup_test();
 
     let execution_id = ExecutionId::from_bytes([0x65; 32]);
@@ -1473,17 +1473,36 @@ async fn output_waiters_receive_exactly_one_threshold_snapshot() {
     )
     .await
     .unwrap();
-    let later = tokio::time::timeout(std::time::Duration::from_millis(100), waiter_a.next()).await;
-    assert!(
-        !matches!(later, Ok(Some(Ok(_)))),
-        "later party shares must not redeliver a growing output snapshot"
-    );
-    assert!(
-        CoordinatorRPCBaseClient::obtain_output_shares(&output_rpc, execution_id)
-            .await
-            .is_err(),
-        "a delivered output must not open a second subscription"
-    );
+    // A share arriving after the threshold still reaches the client: if some earlier share was
+    // faulty, the client needs it to reconstruct.
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_a.next())
+        .await
+        .expect("additional-share snapshot must be delivered")
+        .expect("subscription must remain open after threshold delivery")
+        .expect("additional-share snapshot must deserialize");
+    assert_eq!(snapshot, outputs.to_vec());
+
+    // Sending a snapshot does not show the client received it, so the coordinator forgets
+    // nothing: a client whose subscription dropped resubscribes and gets every share again.
+    drop(waiter_a);
+    let mut resubscribed = None;
+    for _ in 0..50 {
+        match CoordinatorRPCBaseClient::obtain_output_shares(&output_rpc, execution_id).await {
+            Ok(subscription) => {
+                resubscribed = Some(subscription);
+                break;
+            }
+            // The coordinator may not have seen the old subscription close yet.
+            Err(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+    let mut waiter_b = resubscribed.expect("a dropped output subscription can be renewed");
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(1), waiter_b.next())
+        .await
+        .expect("a renewed subscription receives the retained shares")
+        .expect("renewed subscription must remain open")
+        .expect("renewed snapshot must deserialize");
+    assert_eq!(snapshot, outputs.to_vec());
 }
 
 // A client that abandons a still-pending `receive_assigned_mask_shares` subscription (e.g. it

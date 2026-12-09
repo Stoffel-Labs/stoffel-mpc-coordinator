@@ -1521,14 +1521,15 @@ struct CoordinatorExecutionState {
     masked_inputs: Vec<bool>,
     /// The current round.
     round: Round,
-    /// Stores encrypted output shares sent by MPC nodes for MPC clients. The first element of the key is the client ID,
-    /// the second is the node ID.
+    /// Encrypted output shares sent by MPC nodes for MPC clients, by client ID, then node ID.
+    /// Retained until the execution is retired, never dropped on delivery: a successful
+    /// `SubscriptionSink::send` only means the snapshot was queued on this side of the WebSocket,
+    /// not that the client received it, and a client whose reconstruction fails on faulty shares
+    /// needs the later ones.
     output_shares: HashMap<ClientIdentity, HashMap<ClientIdentity, EncryptedOutputShares>>,
-    /// Clients waiting for the first reconstructable output snapshot.
+    /// A client remains subscribed as additional parties submit output shares, receiving a new
+    /// snapshot for each one once the threshold is reached.
     output_sinks: HashMap<ClientIdentity, Arc<SubscriptionSink>>,
-    /// Clients whose reconstructable output snapshot is being, or has been, delivered. This
-    /// prevents later party submissions from repeatedly sending growing snapshots.
-    output_deliveries: HashSet<ClientIdentity>,
     /// The set of clients that are permitted to call `obtain_output_shares`.
     output_clients: Vec<ClientIdentity>,
     /// Optional index assignments used to prevent clients from reserving indices assigned to others.
@@ -1563,7 +1564,9 @@ fn prune_failed_subscriptions(
 
 /// Serialize a subscription item once, then reuse that encoded payload for every sink. The
 /// JSON-RPC envelope is still sink-specific, but the expensive walk over large byte payloads is
-/// no longer repeated once per MPC party.
+/// no longer repeated once per MPC party. Each send is bounded by `SUBSCRIPTION_SEND_TIMEOUT`,
+/// so one subscriber that stops draining its socket cannot stall the broadcast; a send that
+/// times out counts as failed, like a closed subscription.
 async fn broadcast_subscription_item<T: Serialize>(
     sinks: &[Arc<SubscriptionSink>],
     item: &T,
@@ -1575,11 +1578,14 @@ async fn broadcast_subscription_item<T: Serialize>(
         to_json_raw_value(item).expect("failed to serialize subscription item"),
     );
     let results =
-        futures_util::future::join_all(sinks.iter().map(|sink| sink.send(message.clone()))).await;
+        futures_util::future::join_all(sinks.iter().map(|sink| {
+            tokio::time::timeout(SUBSCRIPTION_SEND_TIMEOUT, sink.send(message.clone()))
+        }))
+        .await;
     sinks
         .iter()
         .zip(results)
-        .filter_map(|(sink, result)| result.is_err().then(|| Arc::clone(sink)))
+        .filter_map(|(sink, result)| (!matches!(result, Ok(Ok(())))).then(|| Arc::clone(sink)))
         .collect()
 }
 
@@ -2116,7 +2122,6 @@ impl CoordinatorExecutionState {
             round: Round::Idle,
             output_shares: HashMap::new(),
             output_sinks: HashMap::new(),
-            output_deliveries: HashSet::new(),
             output_clients,
             input_assignments,
             input_clients,
@@ -2385,9 +2390,6 @@ impl CoordinatorExecutionState {
         client_id: &ClientIdentity,
         min_shares: usize,
     ) -> Option<OutputDelivery> {
-        if self.output_deliveries.contains(client_id) {
-            return None;
-        }
         let waiter = self.output_sinks.get(client_id)?.clone();
         if waiter.is_closed() {
             self.output_sinks.remove(client_id);
@@ -2411,8 +2413,6 @@ impl CoordinatorExecutionState {
             })
             .collect();
 
-        self.output_sinks.remove(client_id);
-        self.output_deliveries.insert(client_id.clone());
         Some((waiter, output_shares))
     }
 }
@@ -2434,15 +2434,24 @@ async fn deliver_ready_output_waiters(
         return;
     };
 
+    // A successful send is only local: it does not show that the client received the snapshot.
+    // So nothing is forgotten here. The shares stay, and a client that never got them (or needs
+    // more because some were faulty) receives the next snapshot or resubscribes. Only a waiter
+    // that failed or timed out is dropped, so that a resubscription is accepted.
     let json = to_json_raw_value(&output_shares).expect("failed convert to JSON");
-    let delivered = waiter.send(json).await.is_ok();
-    let mut shared = shared.lock().await;
-    if let Some(execution) = shared.executions.get_mut(&execution_id) {
-        if delivered {
-            execution.output_shares.remove(client_id);
-        } else {
-            // Preserve the collected shares so a reconnect can retry delivery.
-            execution.output_deliveries.remove(client_id);
+    if !matches!(
+        tokio::time::timeout(SUBSCRIPTION_SEND_TIMEOUT, waiter.send(json)).await,
+        Ok(Ok(()))
+    ) {
+        let mut shared = shared.lock().await;
+        if let Some(execution) = shared.executions.get_mut(&execution_id) {
+            if execution
+                .output_sinks
+                .get(client_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &waiter))
+            {
+                execution.output_sinks.remove(client_id);
+            }
         }
     }
 }
@@ -3128,9 +3137,11 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
         // WebSockets. New subscribers are added to the live lists and cannot be lost while this
         // broadcast is in flight; they replay this event from history during subscription.
         let sinks = d.reserved_index_sinks.clone();
-        let assigned_sinks = (!assigned_reservations.is_empty())
-            .then(|| d.assigned_reserved_index_sinks.clone())
-            .unwrap_or_default();
+        let assigned_sinks = if assigned_reservations.is_empty() {
+            Vec::new()
+        } else {
+            d.assigned_reserved_index_sinks.clone()
+        };
         drop(d);
 
         let (failed, assigned_failed) = tokio::join!(
@@ -3246,12 +3257,6 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             ));
         }
 
-        // The client already has enough shares. Remaining parties need not upload or trigger
-        // another copy of the same output snapshot.
-        if d.output_deliveries.contains(&client_id) {
-            return Ok(());
-        }
-
         // a node cannot send output shares for a client twice
         let client_shares = d.output_shares.entry(client_id.clone()).or_default();
         if client_shares.contains_key(&self.id) {
@@ -3308,10 +3313,9 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                 None::<()>,
             )),
             Ok(d)
-                if d.output_deliveries.contains(&self.id)
-                    || d.output_sinks
-                        .get(&self.id)
-                        .is_some_and(|sink| !sink.is_closed()) =>
+                if d.output_sinks
+                    .get(&self.id)
+                    .is_some_and(|sink| !sink.is_closed()) =>
             {
                 Some(ErrorObjectOwned::owned(
                     ErrorCode::ServerError(OutputSharesAlreadyRequested as i32).code(),
@@ -3335,7 +3339,6 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
         // Recheck after reacquiring the lock in case another subscription for
         // the same identity won the handshake race.
         if !d.output_clients.contains(&self.id)
-            || d.output_deliveries.contains(&self.id)
             || d.output_sinks
                 .get(&self.id)
                 .is_some_and(|current| !current.is_closed())
