@@ -144,6 +144,65 @@ pub struct ExecutionRegistration {
     pub min_output_shares: u64,
 }
 
+/// How an execution's clients come to hold its input slots and output rights.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AdmissionPolicy {
+    /// Every client is named in the `ExecutionRegistration`. This is the policy of every
+    /// execution registered with `register_execution`, locally or over RPC.
+    #[default]
+    PreRegistered,
+    /// The registration fixes only the client slots (`OpenExecutionRegistration`). Any native
+    /// mTLS client that is not an MPC party binds a free slot with `associate_client`, first come,
+    /// first served, until input collection begins. Browser clients cannot join an open
+    /// execution: they are only ever admitted as identities named in a registration.
+    ///
+    /// Use it only where reaching the coordinator is already access-controlled: anyone who can
+    /// complete an mTLS handshake with it can bind every slot.
+    Open,
+}
+
+/// The shape of one client slot of an open execution. A slot's position in
+/// `OpenExecutionRegistration::client_slots` is its slot index, and slot `i` owns the
+/// `input_count` global input indices that follow every earlier slot's inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSlotSpec {
+    pub input_count: u64,
+    pub output_count: u64,
+}
+
+/// An execution under `AdmissionPolicy::Open`. Registered in-process with
+/// `CoordinatorRPCServerSharedBase::register_open_execution`, or by an MPC party with the
+/// `register_open_execution` RPC; the `register_execution` RPC keeps registering pre-registered
+/// executions only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenExecutionRegistration {
+    pub execution_id: ExecutionId,
+    pub program_hash: [u8; 32],
+    pub client_slots: Vec<ClientSlotSpec>,
+    /// Number of independently encrypted node shares required before an output client is notified.
+    pub min_output_shares: u64,
+}
+
+impl OpenExecutionRegistration {
+    /// Every slot's input count, summed, or `None` on overflow.
+    pub fn n_inputs(&self) -> Option<u64> {
+        self.client_slots
+            .iter()
+            .try_fold(0u64, |sum, slot| sum.checked_add(slot.input_count))
+    }
+}
+
+/// The slot `associate_client` bound the caller to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientAssociation {
+    pub client_slot: u32,
+    /// The first global input index the slot owns. The caller must reserve and submit exactly
+    /// `input_start..input_start + input_count`.
+    pub input_start: u64,
+    pub input_count: u64,
+    pub output_count: u64,
+}
+
 /// The node-side RPC interface.
 pub mod node_rpc {
     use super::{AssignedMaskReservation, AssignedMaskShare, ClientIdentity};
@@ -696,13 +755,13 @@ pub mod node_rpc {
     }
 
     impl NodeRPCServerInternal {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 executions: HashMap::new(),
             }
         }
 
-        fn register_execution(
+        pub(crate) fn register_execution(
             &mut self,
             execution_id: ExecutionId,
         ) -> Result<(), CoordinatorError> {
@@ -1060,6 +1119,67 @@ pub trait CoordinatorRPCBase {
     async fn obtain_output_shares(&self, execution_id: ExecutionId) -> SubscriptionResult;
 }
 
+/// Client admission for `AdmissionPolicy::Open` executions. Kept apart from
+/// `CoordinatorRPCBase` so that adding it does not break existing implementors of that trait;
+/// `CoordinatorRPCServerConnectionBase` implements it, and an embedder serving its own
+/// connection type exposes it by merging `CoordinatorAdmissionRPCServer::into_rpc` of the base
+/// connection into its module.
+#[rpc(server, client)]
+pub trait CoordinatorAdmissionRPC {
+    /// Registers an execution under `AdmissionPolicy::Open`, like
+    /// `CoordinatorRPCServerSharedBase::register_open_execution`. MPC parties only, as for
+    /// `register_execution`; every party of a standing deployment may send the same registration,
+    /// and identical re-registrations are no-ops.
+    #[method(name = "register_open_execution")]
+    async fn register_open_execution(
+        &self,
+        registration: OpenExecutionRegistration,
+    ) -> RpcResult<()>;
+
+    /// Binds the calling native mTLS client to a free client slot of an open execution:
+    /// `client_slot` when given, otherwise the lowest free slot. Allowed until input collection
+    /// begins. Idempotent: a client that is already bound gets its slot back, unless it names a
+    /// different one. MPC parties cannot bind slots, and pre-registered executions refuse.
+    #[method(name = "associate_client")]
+    async fn associate_client(
+        &self,
+        execution_id: ExecutionId,
+        client_slot: Option<u32>,
+    ) -> RpcResult<ClientAssociation>;
+
+    /// The identity bound to each client slot of an open execution, by slot index. Served to MPC
+    /// parties only, and only once every slot is bound: bindings are never removed and a full
+    /// table has no free slot, so from then on the set cannot change and every party reads the
+    /// same one.
+    #[method(name = "get_client_admissions")]
+    async fn get_client_admissions(
+        &self,
+        execution_id: ExecutionId,
+    ) -> RpcResult<Vec<ClientIdentity>>;
+}
+
+/// Errors returned by `CoordinatorAdmissionRPC`, as JSON-RPC server error codes. Separate from
+/// `CoordinatorRPCBaseError` so that enum stays unchanged; the numbers do not collide with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinatorAdmissionRPCError {
+    /// Input collection has begun, so no slot can be bound any more.
+    AssociationClosed = 20,
+    /// Every slot is bound.
+    CapacityExhausted = 21,
+    /// The requested slot does not exist.
+    SlotOutOfRange = 22,
+    /// The requested slot is bound to another client.
+    SlotTaken = 23,
+    /// `get_client_admissions` while a slot is still unbound.
+    AdmissionsNotFrozen = 33,
+    /// The caller is already bound to a different slot.
+    AlreadyAssociated = 30,
+    /// The execution is not under `AdmissionPolicy::Open`.
+    NotOpenAdmission = 42,
+    /// MPC parties cannot bind client slots.
+    PartyCannotAssociate = 43,
+}
+
 /// Errors returned to RPC clients by the basic coordinator RPC interface.
 pub enum CoordinatorRPCBaseError {
     NotDesignatedParty = 1,
@@ -1224,6 +1344,12 @@ struct CoordinatorExecutionState {
     output_clients: Vec<ClientIdentity>,
     /// Optional index assignments used to prevent clients from reserving indices assigned to others.
     input_assignments: Vec<InputSlotAssignment>,
+    /// The client each `InputSlotAssignment::client_index` names. For a pre-registered execution
+    /// this is `registration.input_assignment.clients`, every entry bound; for an open execution
+    /// it has one entry per client slot, unbound until a client calls `associate_client`.
+    input_clients: Vec<Option<ClientIdentity>>,
+    /// `Some` exactly for an execution under `AdmissionPolicy::Open`.
+    open_registration: Option<OpenExecutionRegistration>,
 }
 
 type TransitionDelivery = (Round, Event, Vec<SubscriptionSink>);
@@ -1346,7 +1472,7 @@ impl CoordinatorRPCServerSharedBase {
         registration: ExecutionRegistration,
     ) -> Result<(), CoordinatorError> {
         if let Some(existing) = self.executions.get(&registration.execution_id) {
-            if existing.registration == registration {
+            if existing.open_registration.is_none() && existing.registration == registration {
                 return Ok(());
             }
             return Err(CoordinatorError::JSONError(format!(
@@ -1354,19 +1480,48 @@ impl CoordinatorRPCServerSharedBase {
                 registration.execution_id
             )));
         }
-        // Reject intrinsically oversized requests before reclaiming completed work.
-        if registration.n_inputs > MAX_INPUTS_PER_EXECUTION {
-            return Err(CoordinatorError::JSONError(
-                "too many input slots".to_owned(),
-            ));
+        let execution =
+            CoordinatorExecutionState::new(registration, self.n, self.mpc_nodes.clone())?;
+        self.insert_execution(execution)
+    }
+
+    /// Registers an execution under `AdmissionPolicy::Open`: its client slots are fixed now and
+    /// bound later, by native clients calling `associate_client`. Re-registering an identical
+    /// open execution is a no-op; anything else under the same ID is refused.
+    pub fn register_open_execution(
+        &mut self,
+        registration: OpenExecutionRegistration,
+    ) -> Result<(), CoordinatorError> {
+        if let Some(existing) = self.executions.get(&registration.execution_id) {
+            if existing.open_registration.as_ref() == Some(&registration) {
+                return Ok(());
+            }
+            return Err(CoordinatorError::JSONError(format!(
+                "Execution {} is already registered with different metadata",
+                registration.execution_id
+            )));
         }
+        let execution =
+            CoordinatorExecutionState::new_open(registration, self.n, self.mpc_nodes.clone())?;
+        self.insert_execution(execution)
+    }
+
+    /// The admission policy of a registered execution, or `None` if it is not registered.
+    pub fn admission_policy(&self, execution_id: ExecutionId) -> Option<AdmissionPolicy> {
+        self.executions
+            .get(&execution_id)
+            .map(CoordinatorExecutionState::admission)
+    }
+
+    fn insert_execution(
+        &mut self,
+        execution: CoordinatorExecutionState,
+    ) -> Result<(), CoordinatorError> {
+        let n_inputs = execution.registration.n_inputs;
         loop {
-            let live_slots = self
-                .executions
-                .values()
-                .try_fold(registration.n_inputs, |total, state| {
-                    total.checked_add(state.registration.n_inputs)
-                });
+            let live_slots = self.executions.values().try_fold(n_inputs, |total, state| {
+                total.checked_add(state.registration.n_inputs)
+            });
             if self.executions.len() < DEFAULT_MAX_CONCURRENT_EXECUTIONS
                 && live_slots.is_some_and(|total| total <= MAX_LIVE_INPUT_SLOTS)
             {
@@ -1390,9 +1545,8 @@ impl CoordinatorRPCServerSharedBase {
                 .expect("existing eviction candidate");
             self.retired.seal(id, execution.retirement_acks);
         }
-        let execution =
-            CoordinatorExecutionState::new(registration.clone(), self.n, self.mpc_nodes.clone())?;
-        self.executions.insert(registration.execution_id, execution);
+        self.executions
+            .insert(execution.registration.execution_id, execution);
         Ok(())
     }
 
@@ -1542,29 +1696,55 @@ fn expand_input_ranges(ranges: &[InputClientRange]) -> Vec<InputSlotAssignment> 
     slots
 }
 
+/// Refuses an input count the coordinator will not allocate per-input state for. Runs before
+/// any per-input allocation and before reclaiming completed executions to make room.
+fn check_input_allocation(n_inputs: u64) -> Result<(), CoordinatorError> {
+    if n_inputs > MAX_INPUTS_PER_EXECUTION {
+        return Err(CoordinatorError::JSONError(
+            "execution input count exceeds the allocation limit".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// The checks every registration shares, whatever its admission policy.
+fn validate_registration_header(
+    execution_id: ExecutionId,
+    program_hash: &[u8; 32],
+    min_output_shares: u64,
+    n: u64,
+) -> Result<(), CoordinatorError> {
+    if execution_id.is_zero() {
+        return Err(CoordinatorError::JSONError(
+            "execution ID must be nonzero".to_string(),
+        ));
+    }
+    if *program_hash == [0; 32] {
+        return Err(CoordinatorError::JSONError(
+            "program hash must be nonzero".to_string(),
+        ));
+    }
+    if min_output_shares == 0 || min_output_shares > n {
+        return Err(CoordinatorError::JSONError(format!(
+            "Output quorum {min_output_shares} must be between 1 and {n}"
+        )));
+    }
+    Ok(())
+}
+
 impl CoordinatorExecutionState {
     fn new(
         registration: ExecutionRegistration,
         n: u64,
-        mut output_party_order: Vec<ClientIdentity>,
+        output_party_order: Vec<ClientIdentity>,
     ) -> Result<Self, CoordinatorError> {
-        // stoffelnet assigns protocol IDs by lexicographically sorted SPKI bytes.
-        output_party_order.sort();
-        if registration.execution_id.is_zero() {
-            return Err(CoordinatorError::JSONError(
-                "execution ID must be nonzero".to_string(),
-            ));
-        }
-        if registration.program_hash == [0; 32] {
-            return Err(CoordinatorError::JSONError(
-                "program hash must be nonzero".to_string(),
-            ));
-        }
-        if registration.n_inputs > MAX_INPUTS_PER_EXECUTION {
-            return Err(CoordinatorError::JSONError(
-                "execution input count exceeds the allocation limit".to_owned(),
-            ));
-        }
+        validate_registration_header(
+            registration.execution_id,
+            &registration.program_hash,
+            registration.min_output_shares,
+            n,
+        )?;
+        check_input_allocation(registration.n_inputs)?;
         let ranges_total: u64 = registration
             .input_assignment
             .ranges
@@ -1590,17 +1770,106 @@ impl CoordinatorExecutionState {
                 range.client_index
             )));
         }
-        if registration.min_output_shares == 0 || registration.min_output_shares > n {
+        let input_assignments = expand_input_ranges(&registration.input_assignment.ranges);
+        let input_clients = registration
+            .input_assignment
+            .clients
+            .iter()
+            .cloned()
+            .map(Some)
+            .collect();
+        let output_clients = registration.output_clients.clone();
+        Self::from_parts(
+            registration,
+            output_party_order,
+            input_assignments,
+            input_clients,
+            output_clients,
+            None,
+        )
+    }
+
+    /// An open execution: its slot table becomes an `InputAssignment` whose `client_index` is
+    /// the slot index, with every slot unbound and no output client yet. The synthesized
+    /// `registration` names no client, which is what keeps every client out until it binds a slot
+    /// (and keeps browser clients, which are only admitted as registered identities, out for good).
+    fn new_open(
+        registration: OpenExecutionRegistration,
+        n: u64,
+        output_party_order: Vec<ClientIdentity>,
+    ) -> Result<Self, CoordinatorError> {
+        validate_registration_header(
+            registration.execution_id,
+            &registration.program_hash,
+            registration.min_output_shares,
+            n,
+        )?;
+        if registration.client_slots.is_empty() {
+            return Err(CoordinatorError::JSONError(
+                "an open execution needs at least one client slot".to_string(),
+            ));
+        }
+        let n_slots = u32::try_from(registration.client_slots.len())
+            .map_err(|_| CoordinatorError::JSONError("too many client slots".to_string()))?;
+        if let Some(slot) = registration
+            .client_slots
+            .iter()
+            .position(|slot| slot.input_count == 0 && slot.output_count == 0)
+        {
             return Err(CoordinatorError::JSONError(format!(
-                "Output quorum {} must be between 1 and {n}",
-                registration.min_output_shares
+                "client slot {slot} has neither inputs nor outputs"
             )));
         }
+        let n_inputs = registration.n_inputs().ok_or_else(|| {
+            CoordinatorError::JSONError("client slot input counts overflow".to_string())
+        })?;
+        check_input_allocation(n_inputs)?;
+        let ranges = (0..n_slots)
+            .zip(&registration.client_slots)
+            .filter(|(_, slot)| slot.input_count > 0)
+            .map(|(client_index, slot)| InputClientRange {
+                client_index,
+                count: slot.input_count,
+            })
+            .collect::<Vec<_>>();
+        let input_assignments = expand_input_ranges(&ranges);
+        let synthesized = ExecutionRegistration {
+            execution_id: registration.execution_id,
+            program_hash: registration.program_hash,
+            n_inputs,
+            output_clients: Vec::new(),
+            input_assignment: InputAssignment {
+                clients: Vec::new(),
+                ranges,
+            },
+            min_output_shares: registration.min_output_shares,
+        };
+        let input_clients = vec![None; registration.client_slots.len()];
+        Self::from_parts(
+            synthesized,
+            output_party_order,
+            input_assignments,
+            input_clients,
+            Vec::new(),
+            Some(registration),
+        )
+    }
+
+    fn from_parts(
+        registration: ExecutionRegistration,
+        mut output_party_order: Vec<ClientIdentity>,
+        input_assignments: Vec<InputSlotAssignment>,
+        input_clients: Vec<Option<ClientIdentity>>,
+        output_clients: Vec<ClientIdentity>,
+        open_registration: Option<OpenExecutionRegistration>,
+    ) -> Result<Self, CoordinatorError> {
+        // stoffelnet assigns protocol IDs by lexicographically sorted SPKI bytes.
+        output_party_order.sort();
         let n_inputs = usize::try_from(registration.n_inputs)
             .map_err(|_| CoordinatorError::U64ToUsizeError)?;
         Ok(Self {
             output_party_order,
-            registration: registration.clone(),
+            registration,
             retirement_acks: HashSet::new(),
             transition_votes: HashMap::new(),
             sinks: HashMap::new(),
@@ -1620,20 +1889,44 @@ impl CoordinatorExecutionState {
             round: Round::Idle,
             output_shares: HashMap::new(),
             output_sinks: HashMap::new(),
-            output_clients: registration.output_clients.clone(),
-            input_assignments: expand_input_ranges(&registration.input_assignment.ranges),
+            output_clients,
+            input_assignments,
+            input_clients,
+            open_registration,
         })
     }
 
+    fn admission(&self) -> AdmissionPolicy {
+        if self.open_registration.is_some() {
+            AdmissionPolicy::Open
+        } else {
+            AdmissionPolicy::PreRegistered
+        }
+    }
+
+    /// Whether clients can still bind slots: until input collection begins.
+    fn association_open(&self) -> bool {
+        matches!(
+            self.round,
+            Round::Idle | Round::Preprocessing | Round::InputMaskReservation
+        )
+    }
+
+    /// Open executions only: the first slot no client is bound to.
+    fn first_unbound_slot(&self) -> Option<usize> {
+        self.open_registration
+            .as_ref()
+            .and_then(|_| self.input_clients.iter().position(Option::is_none))
+    }
+
     /// Resolves an input slot's owning client identity. `client_index` is validated against
-    /// `input_assignment.clients` in `new`, so this only returns `None` for a slot that isn't
-    /// one of `self.input_assignments` (i.e. an out-of-range slot index, not an out-of-range
-    /// `client_index`).
+    /// `input_assignment.clients` in `new`, so for a pre-registered execution this only returns
+    /// `None` for a slot that isn't one of `self.input_assignments`; for an open execution it
+    /// also returns `None` while the slot is unbound.
     fn input_slot_client(&self, slot: &InputSlotAssignment) -> Option<&ClientIdentity> {
-        self.registration
-            .input_assignment
-            .clients
+        self.input_clients
             .get(slot.client_index as usize)
+            .and_then(Option::as_ref)
     }
 
     async fn subscribe_reserved_indices(&mut self, sink: SubscriptionSink) -> SubscriptionResult {
@@ -1745,6 +2038,19 @@ impl CoordinatorExecutionState {
     /// Because every honest party proposes `MPCExecution` only after it has received all inputs,
     /// this can only ever hold back a proposal that no honest party would have made.
     fn blocking_precondition(&self, next_round: Round) -> Option<String> {
+        // Entering either round closes association, and the program needs every slot's client:
+        // `MPCExecution` is listed too because an execution without inputs skips straight to it.
+        if matches!(next_round, Round::InputCollection | Round::MPCExecution) {
+            let unbound = self.open_registration.as_ref().map_or(0, |_| {
+                self.input_clients.iter().filter(|c| c.is_none()).count()
+            });
+            if unbound > 0 {
+                return Some(format!(
+                    "{unbound} of {} client slots are not bound yet",
+                    self.input_clients.len()
+                ));
+            }
+        }
         if next_round == Round::MPCExecution && !self.skips_empty_input_rounds(next_round) {
             let missing = self
                 .masked_inputs
@@ -1914,6 +2220,181 @@ async fn deliver_ready_output_waiters(
 }
 
 /// Pre-implemented RPC methods.
+fn admission_error(code: CoordinatorAdmissionRPCError, message: String) -> ErrorObjectOwned {
+    ErrorObjectOwned::owned(
+        ErrorCode::ServerError(code as i32).code(),
+        message,
+        None::<()>,
+    )
+}
+
+#[async_trait]
+impl CoordinatorAdmissionRPCServer for CoordinatorRPCServerConnectionBase {
+    async fn register_open_execution(
+        &self,
+        registration: OpenExecutionRegistration,
+    ) -> RpcResult<()> {
+        let mut shared = self.d.lock().await;
+        if !shared.mpc_nodes.contains(&self.id) {
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::ServerError(NotParty as i32).code(),
+                "Only configured MPC parties can register executions.",
+                None::<()>,
+            ));
+        }
+        shared
+            .register_open_execution(registration)
+            .map_err(|error| {
+                ErrorObjectOwned::owned(
+                    ErrorCode::ServerError(ExecutionAlreadyRegistered as i32).code(),
+                    error.to_string(),
+                    None::<()>,
+                )
+            })
+    }
+
+    async fn associate_client(
+        &self,
+        execution_id: ExecutionId,
+        client_slot: Option<u32>,
+    ) -> RpcResult<ClientAssociation> {
+        use CoordinatorAdmissionRPCError as E;
+        let (is_party, quorum, roster_head) = {
+            let shared = self.d.lock().await;
+            (
+                shared.mpc_nodes.contains(&self.id),
+                shared.transition_quorum(),
+                shared.mpc_nodes[0].clone(),
+            )
+        };
+        let mut d = self.execution_state(execution_id).await?;
+        let Some(open) = d.open_registration.clone() else {
+            return Err(admission_error(
+                E::NotOpenAdmission,
+                format!("Execution {execution_id} admits pre-registered clients only"),
+            ));
+        };
+        if is_party {
+            return Err(admission_error(
+                E::PartyCannotAssociate,
+                "MPC parties cannot bind client slots".to_string(),
+            ));
+        }
+
+        let bound = d
+            .input_clients
+            .iter()
+            .position(|client| client.as_ref() == Some(&self.id));
+        let slot = match (bound, client_slot) {
+            // Idempotent: a retry, or a lookup of the slot this client already holds. Answered
+            // even after association closed, so a client that lost the first answer can recover.
+            (Some(bound), None) => bound,
+            (Some(bound), Some(requested)) if requested as usize == bound => bound,
+            (Some(bound), Some(requested)) => {
+                return Err(admission_error(
+                    E::AlreadyAssociated,
+                    format!("Client is already bound to slot {bound}, not slot {requested}"),
+                ));
+            }
+            (None, _) if !d.association_open() => {
+                return Err(admission_error(
+                    E::AssociationClosed,
+                    format!("Association closed when round {:?} began", d.round),
+                ));
+            }
+            (None, Some(requested)) => {
+                let requested = requested as usize;
+                match d.input_clients.get(requested) {
+                    None => {
+                        return Err(admission_error(
+                            E::SlotOutOfRange,
+                            format!(
+                                "Slot {requested} does not exist, there are {} slots",
+                                d.input_clients.len()
+                            ),
+                        ));
+                    }
+                    Some(Some(_)) => {
+                        return Err(admission_error(
+                            E::SlotTaken,
+                            format!("Slot {requested} is bound to another client"),
+                        ));
+                    }
+                    Some(None) => requested,
+                }
+            }
+            (None, None) => d.first_unbound_slot().ok_or_else(|| {
+                admission_error(
+                    E::CapacityExhausted,
+                    "Every client slot is bound".to_string(),
+                )
+            })?,
+        };
+
+        let mut transitions = Vec::new();
+        if bound.is_none() {
+            d.input_clients[slot] = Some(self.id.clone());
+            if open.client_slots[slot].output_count > 0 {
+                d.output_clients.push(self.id.clone());
+            }
+            // The parties may already have proposed `InputCollection` (or, without inputs,
+            // `MPCExecution`), held back only because a slot was unbound: binding the last one
+            // must apply it, since no further vote will arrive to retry.
+            transitions = d.try_advance(quorum, &roster_head);
+        }
+
+        drop(d);
+        deliver_transitions(transitions).await;
+
+        let spec = open.client_slots[slot];
+        let input_start = open.client_slots[..slot]
+            .iter()
+            .map(|earlier| earlier.input_count)
+            .sum();
+        Ok(ClientAssociation {
+            client_slot: slot as u32,
+            input_start,
+            input_count: spec.input_count,
+            output_count: spec.output_count,
+        })
+    }
+
+    async fn get_client_admissions(
+        &self,
+        execution_id: ExecutionId,
+    ) -> RpcResult<Vec<ClientIdentity>> {
+        use CoordinatorAdmissionRPCError as E;
+        let is_party = self.d.lock().await.mpc_nodes.contains(&self.id);
+        if !is_party {
+            return Err(ErrorObjectOwned::owned(
+                ErrorCode::ServerError(NotParty as i32).code(),
+                "Only parties can read client admissions.",
+                None::<()>,
+            ));
+        }
+        let d = self.execution_state(execution_id).await?;
+        if d.open_registration.is_none() {
+            return Err(admission_error(
+                E::NotOpenAdmission,
+                format!("Execution {execution_id} admits pre-registered clients only"),
+            ));
+        }
+        // Bindings are never removed and a full table has no free slot, so once every slot is
+        // bound the set can no longer change.
+        let unbound = d.input_clients.iter().filter(|c| c.is_none()).count();
+        if unbound > 0 {
+            return Err(admission_error(
+                E::AdmissionsNotFrozen,
+                format!(
+                    "{unbound} of {} client slots are not bound yet",
+                    d.input_clients.len()
+                ),
+            ));
+        }
+        Ok(d.input_clients.iter().flatten().cloned().collect())
+    }
+}
+
 #[async_trait]
 impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
     async fn register_execution(&self, registration: ExecutionRegistration) -> RpcResult<()> {
@@ -2794,7 +3275,10 @@ impl stoffel_mpc_coordinator_shared::rpc::RPCServerConnection
     }
 
     fn into_rpc(self) -> RpcModule<Self> {
-        crate::CoordinatorRPCBaseServer::into_rpc(self)
+        let mut rpc = crate::CoordinatorRPCBaseServer::into_rpc(self.clone());
+        rpc.merge(crate::CoordinatorAdmissionRPCServer::into_rpc(self))
+            .expect("admission method names are distinct from the base methods");
+        rpc
     }
 }
 
@@ -3061,6 +3545,36 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
     /// the bug this RPC method replaces.
     pub async fn request_shutdown(&self) -> Result<(), CoordinatorError> {
         CoordinatorRPCBaseClient::request_shutdown(self.rpc())
+            .await
+            .map_err(|error| CoordinatorError::JSONError(error.to_string()))
+    }
+
+    /// Binds this client to a slot of an open execution (`AdmissionPolicy::Open`): `client_slot`
+    /// when given, otherwise the lowest free one. See `CoordinatorAdmissionRPC::associate_client`.
+    pub async fn associate_client(
+        &self,
+        client_slot: Option<u32>,
+    ) -> Result<ClientAssociation, CoordinatorError> {
+        CoordinatorAdmissionRPCClient::associate_client(self.rpc(), self.execution_id, client_slot)
+            .await
+            .map_err(|error| CoordinatorError::JSONError(error.to_string()))
+    }
+
+    /// For MPC parties: registers an open execution, like `register_execution` does a
+    /// pre-registered one. See `CoordinatorAdmissionRPC::register_open_execution`.
+    pub async fn register_open_execution(
+        &self,
+        registration: OpenExecutionRegistration,
+    ) -> Result<(), CoordinatorError> {
+        CoordinatorAdmissionRPCClient::register_open_execution(self.rpc(), registration)
+            .await
+            .map_err(|error| CoordinatorError::JSONError(error.to_string()))
+    }
+
+    /// For MPC parties: the identity bound to each slot of an open execution, by slot index,
+    /// once every slot is bound.
+    pub async fn get_client_admissions(&self) -> Result<Vec<ClientIdentity>, CoordinatorError> {
+        CoordinatorAdmissionRPCClient::get_client_admissions(self.rpc(), self.execution_id)
             .await
             .map_err(|error| CoordinatorError::JSONError(error.to_string()))
     }

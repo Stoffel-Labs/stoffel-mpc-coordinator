@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+Additive: existing registrations, RPC methods, wire formats and trait implementations are
+unchanged, and every execution registered as before is `AdmissionPolicy::PreRegistered`.
+
+### Added
+
+- Added open client admission for native mTLS clients: `AdmissionPolicy` (`PreRegistered`, `Open`), `OpenExecutionRegistration` and `ClientSlotSpec`, registered in-process with `CoordinatorRPCServerSharedBase::register_open_execution` or by an MPC party with the `register_open_execution` RPC method, and inspected with `admission_policy`. A client that is not an MPC party binds a free slot of an open execution, first come, first served, with the new `associate_client` RPC method until input collection begins; `InputCollection` (or `MPCExecution` without inputs) waits until every slot is bound, and binding the last slot releases a transition the parties already proposed.
+- Added the `CoordinatorAdmissionRPC` trait (`associate_client`, and the party-only `register_open_execution` and `get_client_admissions`, the latter served once every slot is bound), its error codes `CoordinatorAdmissionRPCError`, and `OffChainCoordinatorClient::associate_client`, `register_open_execution` and `get_client_admissions`. `CoordinatorRPCServerConnectionBase` and `tests::fake_coord::CoordinatorConnection` serve it; other connection types opt in by merging it.
+- Added open admission for browser clients: the `browser_bind_open_identity` method, on the coordinator's and the MPC nodes' browser listeners, makes a browser's session ECDSA key its identity, with no passkey or registration, and on the coordinator binds it to a slot of an open execution through `associate_client`. Browser and native clients can fill the slots of one open execution in any mix.
+- Added `run-coord --admission pre-registered|open` (default `pre-registered`). `open` requires `--one-off` and `--program`, takes the client slots from the program manifest, and refuses `--client-bindings`, `--output-clients` and `--n-inputs`.
+
+### Changed
+
+- `browser_bind_webauthn_identity` refuses open executions, which name no identity to resolve a passkey against; browsers join them with `browser_bind_open_identity`.
+
 ### Fixed
 
 - Enforce off-chain execution phases and output frame validation, and bound the
