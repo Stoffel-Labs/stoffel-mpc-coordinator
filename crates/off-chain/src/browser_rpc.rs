@@ -293,7 +293,9 @@ struct MaskRange {
 #[derive(Clone, Debug, Deserialize)]
 struct MaskedInputBatch {
     reserved_indices: Vec<u64>,
-    masked_inputs: Vec<Vec<u8>>,
+    /// Base64, like every other masked-input payload (`WireBytes`): a browser may submit as
+    /// many inputs as its registration assigns it.
+    masked_inputs: Vec<crate::WireBytes>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -644,13 +646,7 @@ pub async fn coordinator_browser_methods(
                 CoordinatorRPCServerConnectionBase::new(state.coordinator.clone(), identity)
                     .submit_masked_inputs(
                         call.execution_id,
-                        // Browsers keep sending byte arrays; `WireBytes` only changes the
-                        // native transport's encoding.
-                        batch
-                            .masked_inputs
-                            .into_iter()
-                            .map(crate::WireBytes::from)
-                            .collect(),
+                        batch.masked_inputs,
                         batch.reserved_indices,
                     )
                     .await?;
@@ -668,7 +664,7 @@ pub async fn coordinator_browser_methods(
         .expect("method name is unique");
 
     module
-        .register_async_method::<RpcResult<Option<Vec<(Vec<u8>, Vec<u8>)>>>, _, _>(
+        .register_async_method::<RpcResult<Option<Vec<crate::EncryptedOutputShares>>>, _, _>(
             "browser_output_shares",
             |params, state, _| async move {
                 let call: BrowserCall = params.one()?;
@@ -1083,7 +1079,7 @@ impl CoordinatorRPCServerSharedBase {
         &self,
         execution_id: ExecutionId,
         client: &ClientIdentity,
-    ) -> RpcResult<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
+    ) -> RpcResult<Option<Vec<crate::EncryptedOutputShares>>> {
         let execution = self
             .executions
             .get(&execution_id)
@@ -1097,21 +1093,11 @@ impl CoordinatorRPCServerSharedBase {
         if client_shares.len() < execution.registration.min_output_shares as usize {
             return Ok(None);
         }
-        // Byte arrays on the browser wire, as before `WireBytes`.
+        // Positional slots, as for native clients: a missing party's slot is empty.
         let shares = execution
             .output_party_order
             .iter()
-            .map(|party| {
-                client_shares
-                    .get(party)
-                    .map(|(encapped_key, ciphertext)| {
-                        (
-                            encapped_key.as_slice().to_vec(),
-                            ciphertext.as_slice().to_vec(),
-                        )
-                    })
-                    .unwrap_or_default()
-            })
+            .map(|party| client_shares.get(party).cloned().unwrap_or_default())
             .collect();
         Ok(Some(shares))
     }
@@ -2569,7 +2555,7 @@ mod tests {
         // Tab 1 submits, signed with its own still-valid session_token_a.
         let body = serde_json::to_vec(&serde_json::json!({
             "reserved_indices": [0u64],
-            "masked_inputs": [vec![7u8, 7, 7]],
+            "masked_inputs": [crate::WireBytes(vec![7u8, 7, 7])],
         }))
         .unwrap();
         let created = current_unix_time();
@@ -2608,6 +2594,35 @@ mod tests {
                 .await
                 .resolve_ecdh_public_key(execution_id(), &identity_public_key),
             Some(ecdh_key_a),
+        );
+    }
+
+    /// The browser payloads are base64 (`WireBytes`) like the native ones. These are the shapes
+    /// the WASM client (`stoffel-wasm-client`) and the browser client library read and write.
+    #[test]
+    fn browser_payloads_are_base64() {
+        let batch: MaskedInputBatch =
+            serde_json::from_str(r#"{"reserved_indices":[0],"masked_inputs":["BwcH"]}"#).unwrap();
+        assert_eq!(batch.masked_inputs, vec![crate::WireBytes(vec![7, 7, 7])]);
+        assert!(serde_json::from_str::<MaskedInputBatch>(
+            r#"{"reserved_indices":[0],"masked_inputs":[[7,7,7]]}"#
+        )
+        .is_err());
+
+        let mask_share = AssignedMaskShare {
+            reserved_index: 3,
+            share_bytes: crate::WireBytes(vec![7, 7, 7]),
+        };
+        assert_eq!(
+            serde_json::to_value(&mask_share).unwrap(),
+            serde_json::json!({ "reserved_index": 3, "share_bytes": "BwcH" })
+        );
+
+        let output: crate::EncryptedOutputShares =
+            (crate::WireBytes(vec![1]), crate::WireBytes(vec![7, 7, 7]));
+        assert_eq!(
+            serde_json::to_value(vec![output]).unwrap(),
+            serde_json::json!([["AQ==", "BwcH"]])
         );
     }
 
