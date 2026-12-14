@@ -31,7 +31,7 @@ use stoffel_mpc_coordinator_shared::{
     round_before, round_index, rpc::RPCServerHandle, Coordinator, CoordinatorError, ExecutionId,
     Round, ShareBound,
 };
-use tokio::sync::{oneshot, MappedMutexGuard, Mutex, MutexGuard};
+use tokio::sync::{oneshot, Mutex, OwnedMutexGuard};
 use CoordinatorRPCBaseError::*;
 
 /// KEM, KDF, and AEAD instantiations are needed to encrypt the output shares for an MPC client
@@ -1435,7 +1435,7 @@ pub struct CoordinatorRPCServerSharedBase {
     mpc_nodes: Vec<ClientIdentity>,
     n: u64,
     t: u64,
-    executions: HashMap<ExecutionId, CoordinatorExecutionState>,
+    executions: HashMap<ExecutionId, ExecutionEntry>,
     /// Set by one-off coordinator invocations via `watch_for_shutdown_request`. Fired by the
     /// `request_shutdown` RPC method; absent (and thus rejecting shutdown requests) for standing
     /// coordinators.
@@ -1494,11 +1494,50 @@ impl RetiredExecutions {
     }
 }
 
-/// All mutable protocol state for one program invocation.
+/// One execution's entry in the coordinator-wide map. `registration`, `open_registration` and
+/// `retirement_acks` are read and written under the outer `CoordinatorRPCServerSharedBase` mutex
+/// only -- they're small, touched only by admission/retirement bookkeeping, and (for the two
+/// registrations) immutable after insertion, so giving them their own per-execution lock would only
+/// add overhead. `state` holds everything that changes during the protocol (rounds, reservations,
+/// subscriptions, ...) behind its own lock, so that one execution's work never blocks another's,
+/// or blocks admission and retirement of unrelated executions.
+struct ExecutionEntry {
+    registration: ExecutionRegistration,
+    open_registration: Option<OpenExecutionRegistration>,
+    retirement_acks: HashSet<ClientIdentity>,
+    state: Arc<Mutex<CoordinatorExecutionState>>,
+}
+
+impl ExecutionEntry {
+    fn new(state: CoordinatorExecutionState) -> Self {
+        Self {
+            registration: state.registration.clone(),
+            open_registration: state.open_registration.clone(),
+            retirement_acks: HashSet::new(),
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    fn admission(&self) -> AdmissionPolicy {
+        if self.open_registration.is_some() {
+            AdmissionPolicy::Open
+        } else {
+            AdmissionPolicy::PreRegistered
+        }
+    }
+}
+
+/// All mutable protocol state for one program invocation. Reached only through its own
+/// `Arc<Mutex<_>>` in `ExecutionEntry::state` -- never nest a lock acquisition for a *different*
+/// execution's state, or for the outer `CoordinatorRPCServerSharedBase`, inside a critical section
+/// that already holds this lock, or a future waiting on one execution's lock could be blocked
+/// behind a future that's waiting on the other, with neither able to proceed.
 struct CoordinatorExecutionState {
     output_party_order: Vec<ClientIdentity>,
+    /// Duplicated in `ExecutionEntry::registration` so that bookkeeping holding only the outer lock
+    /// doesn't need this execution's lock too. Safe because it's immutable after
+    /// `CoordinatorExecutionState::new`.
     registration: ExecutionRegistration,
-    retirement_acks: HashSet<ClientIdentity>,
     /// Parties that have proposed each round transition. A round is applied once its proposer
     /// set reaches the transition quorum, which replaces the previous single designated proposer.
     transition_votes: HashMap<Round, HashSet<ClientIdentity>>,
@@ -1538,7 +1577,8 @@ struct CoordinatorExecutionState {
     /// this is `registration.input_assignment.clients`, every entry bound; for an open execution
     /// it has one entry per client slot, unbound until a client calls `associate_client`.
     input_clients: Vec<Option<ClientIdentity>>,
-    /// `Some` exactly for an execution under `AdmissionPolicy::Open`.
+    /// `Some` exactly for an execution under `AdmissionPolicy::Open`. Immutable after `new_open`,
+    /// and duplicated in `ExecutionEntry::open_registration` for the same reason as `registration`.
     open_registration: Option<OpenExecutionRegistration>,
 }
 
@@ -1610,20 +1650,23 @@ impl CoordinatorRPCServerConnectionBase {
         Self { d: internal, id }
     }
 
+    /// Locks only the target execution's state, not the coordinator-wide map: the outer lock is
+    /// held just long enough to look up and clone the execution's `Arc`, so unrelated executions
+    /// (and admission/retirement of other executions) are never blocked behind whatever the
+    /// caller does with the returned guard.
     async fn execution_state(
         &self,
         execution_id: ExecutionId,
-    ) -> Result<MappedMutexGuard<'_, CoordinatorExecutionState>, ErrorObjectOwned> {
-        let shared = self.d.lock().await;
-        if !shared.executions.contains_key(&execution_id) {
-            return Err(execution_not_found(execution_id));
-        }
-        Ok(MutexGuard::map(shared, |shared| {
+    ) -> Result<OwnedMutexGuard<CoordinatorExecutionState>, ErrorObjectOwned> {
+        let state = {
+            let shared = self.d.lock().await;
             shared
                 .executions
-                .get_mut(&execution_id)
-                .expect("execution presence checked before mapping")
-        }))
+                .get(&execution_id)
+                .map(|entry| entry.state.clone())
+                .ok_or_else(|| execution_not_found(execution_id))?
+        };
+        Ok(state.lock_owned().await)
     }
 }
 
@@ -1741,10 +1784,26 @@ impl CoordinatorRPCServerSharedBase {
     }
 
     /// The admission policy of a registered execution, or `None` if it is not registered.
+    /// Test access to an execution's state while holding the coordinator: tests never contend on
+    /// it, so `try_lock` always succeeds.
+    #[cfg(test)]
+    pub(crate) fn locked_execution(
+        &self,
+        execution_id: ExecutionId,
+    ) -> OwnedMutexGuard<CoordinatorExecutionState> {
+        self.executions
+            .get(&execution_id)
+            .expect("execution")
+            .state
+            .clone()
+            .try_lock_owned()
+            .expect("execution state is uncontended in tests")
+    }
+
     pub fn admission_policy(&self, execution_id: ExecutionId) -> Option<AdmissionPolicy> {
         self.executions
             .get(&execution_id)
-            .map(CoordinatorExecutionState::admission)
+            .map(ExecutionEntry::admission)
     }
 
     fn insert_execution(
@@ -1753,8 +1812,8 @@ impl CoordinatorRPCServerSharedBase {
     ) -> Result<(), CoordinatorError> {
         let n_inputs = execution.registration.n_inputs;
         loop {
-            let live_slots = self.executions.values().try_fold(n_inputs, |total, state| {
-                total.checked_add(state.registration.n_inputs)
+            let live_slots = self.executions.values().try_fold(n_inputs, |total, entry| {
+                total.checked_add(entry.registration.n_inputs)
             });
             if self.executions.len() < DEFAULT_MAX_CONCURRENT_EXECUTIONS
                 && live_slots.is_some_and(|total| total <= MAX_LIVE_INPUT_SLOTS)
@@ -1763,9 +1822,9 @@ impl CoordinatorRPCServerSharedBase {
             }
             // Retain output/history for stragglers until either capacity bound needs it.
             let retirement_quorum = self.retirement_quorum();
-            let evictable = self.executions.iter().find_map(|(id, execution)| {
+            let evictable = self.executions.iter().find_map(|(id, entry)| {
                 (self.one_off_execution != Some(*id)
-                    && execution.retirement_acks.len() >= retirement_quorum)
+                    && entry.retirement_acks.len() >= retirement_quorum)
                     .then_some(*id)
             });
             let Some(id) = evictable else {
@@ -1773,23 +1832,25 @@ impl CoordinatorRPCServerSharedBase {
                     "coordinator execution or input-slot capacity exceeded".to_owned(),
                 ));
             };
-            let execution = self
+            let entry = self
                 .executions
                 .remove(&id)
                 .expect("existing eviction candidate");
-            self.retired.seal(id, execution.retirement_acks);
+            self.retired.seal(id, entry.retirement_acks);
         }
-        self.executions
-            .insert(execution.registration.execution_id, execution);
+        self.executions.insert(
+            execution.registration.execution_id,
+            ExecutionEntry::new(execution),
+        );
         Ok(())
     }
 
     /// Returns the current round of the given execution, or `None` if it is not registered
     /// (either because it never was, or because it has already been retired).
-    pub fn round(&self, execution_id: ExecutionId) -> Option<Round> {
-        self.executions
-            .get(&execution_id)
-            .map(|execution| execution.round)
+    pub async fn round(&self, execution_id: ExecutionId) -> Option<Round> {
+        let state = self.executions.get(&execution_id)?.state.clone();
+        let round = state.lock().await.round;
+        Some(round)
     }
 
     /// Returns a receiver that resolves once a party calls the `request_shutdown` RPC method.
@@ -1834,27 +1895,28 @@ impl CoordinatorRPCServerSharedBase {
         if self.retired.acknowledge(execution_id, party, n) {
             return Ok(());
         }
-        let Some(execution) = self.executions.get_mut(&execution_id) else {
+        let Some(entry) = self.executions.get_mut(&execution_id) else {
             // Already retired and forgotten. Acknowledging twice is not an error: a party that
             // retries after a lost connection must not see its cleanup fail.
             return Ok(());
         };
-        execution.retirement_acks.insert(party.clone());
+        entry.retirement_acks.insert(party.clone());
         Ok(())
     }
 
     /// Whether `execution_id` has reached its retirement quorum but not yet been forgotten.
     pub fn is_retired(&self, execution_id: ExecutionId) -> bool {
         self.retired.contains(execution_id)
-            || self.executions.get(&execution_id).is_some_and(|execution| {
-                execution.retirement_acks.len() >= self.retirement_quorum()
-            })
+            || self
+                .executions
+                .get(&execution_id)
+                .is_some_and(|entry| entry.retirement_acks.len() >= self.retirement_quorum())
     }
 
     fn retirement_progress(&self, execution_id: ExecutionId) -> (usize, usize, bool) {
         let n = self.mpc_nodes.len();
-        if let Some(execution) = self.executions.get(&execution_id) {
-            let acknowledged = execution.retirement_acks.len();
+        if let Some(entry) = self.executions.get(&execution_id) {
+            let acknowledged = entry.retirement_acks.len();
             // Unanimity is a completion *signal* for callers like the one-off coordinator's
             // shutdown poller, not a trigger to drop state here: `retire_execution` no longer
             // removes an execution just because every party acknowledged it, so completeness has
@@ -2104,7 +2166,6 @@ impl CoordinatorExecutionState {
         Ok(Self {
             output_party_order,
             registration,
-            retirement_acks: HashSet::new(),
             transition_votes: HashMap::new(),
             sinks: HashMap::new(),
             trans_events: HashMap::new(),
@@ -2127,14 +2188,6 @@ impl CoordinatorExecutionState {
             input_clients,
             open_registration,
         })
-    }
-
-    fn admission(&self) -> AdmissionPolicy {
-        if self.open_registration.is_some() {
-            AdmissionPolicy::Open
-        } else {
-            AdmissionPolicy::PreRegistered
-        }
     }
 
     /// Whether clients can still bind slots: until input collection begins.
@@ -2423,14 +2476,23 @@ async fn deliver_ready_output_waiters(
     client_id: &ClientIdentity,
     min_shares: usize,
 ) {
-    let Some((waiter, output_shares)) = ({
-        let mut shared = shared.lock().await;
+    // Look the execution's state up under the coordinator-wide lock, then release it: every
+    // access below goes through the per-execution lock, so this never blocks other executions.
+    let state = {
+        let shared = shared.lock().await;
         shared
             .executions
-            .get_mut(&execution_id)
+            .get(&execution_id)
             .expect("output execution remains registered")
-            .ready_output_snapshot(client_id, min_shares)
-    }) else {
+            .state
+            .clone()
+    };
+
+    let snapshot = state
+        .lock()
+        .await
+        .ready_output_snapshot(client_id, min_shares);
+    let Some((waiter, output_shares)) = snapshot else {
         return;
     };
 
@@ -2443,15 +2505,15 @@ async fn deliver_ready_output_waiters(
         tokio::time::timeout(SUBSCRIPTION_SEND_TIMEOUT, waiter.send(json)).await,
         Ok(Ok(()))
     ) {
-        let mut shared = shared.lock().await;
-        if let Some(execution) = shared.executions.get_mut(&execution_id) {
-            if execution
-                .output_sinks
-                .get(client_id)
-                .is_some_and(|current| Arc::ptr_eq(current, &waiter))
-            {
-                execution.output_sinks.remove(client_id);
-            }
+        // Re-lock only this execution. If it was retired while the send was in flight, this
+        // updates a state nothing else references any more, which is harmless.
+        let mut execution = state.lock().await;
+        if execution
+            .output_sinks
+            .get(client_id)
+            .is_some_and(|current| Arc::ptr_eq(current, &waiter))
+        {
+            execution.output_sinks.remove(client_id);
         }
     }
 }
@@ -2689,7 +2751,7 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                 None::<()>,
             ));
         };
-        if shared.round(execution_id) != Some(Round::ProgramFinished) {
+        if shared.round(execution_id).await != Some(Round::ProgramFinished) {
             return Err(ErrorObjectOwned::owned(
                 ErrorCode::ServerError(WrongRound as i32).code(),
                 "The one-off coordinator cannot shut down before ProgramFinished.",
@@ -3394,7 +3456,7 @@ mod veria_regressions {
         let id = ExecutionId::from_bytes([1; 32]);
         // Account for an exhausted slot budget without allocating four million slots.
         state.executions.get_mut(&id).unwrap().registration.n_inputs = MAX_LIVE_INPUT_SLOTS;
-        state.executions.get_mut(&id).unwrap().round = Round::ProgramFinished;
+        state.locked_execution(id).round = Round::ProgramFinished;
         for party in 0..4 {
             state.retire_execution(id, &vec![party]).unwrap();
         }
@@ -3408,8 +3470,9 @@ mod veria_regressions {
 
     #[test]
     fn output_snapshot_preserves_authenticated_party_positions() {
-        let mut state = state(1);
-        let execution = state.executions.values_mut().next().unwrap();
+        let state = state(1);
+        let id = *state.executions.keys().next().unwrap();
+        let mut execution = state.locked_execution(id);
         execution
             .output_shares
             .entry(vec![9])
@@ -3433,10 +3496,12 @@ mod veria_regressions {
     #[tokio::test]
     async fn duplicate_masked_inputs_do_not_mutate_state_or_event_history() {
         let id = ExecutionId::from_bytes([1; 32]);
-        let mut state = state(1);
-        let execution = state.executions.get_mut(&id).unwrap();
-        execution.round = Round::InputCollection;
-        execution.reserved_indices[0] = Some(vec![9]);
+        let state = state(1);
+        {
+            let mut execution = state.locked_execution(id);
+            execution.round = Round::InputCollection;
+            execution.reserved_indices[0] = Some(vec![9]);
+        }
         let shared = Arc::new(Mutex::new(state));
         let client = CoordinatorRPCServerConnectionBase::new(shared.clone(), vec![9]);
         assert!(client
@@ -3444,7 +3509,7 @@ mod veria_regressions {
             .await
             .is_err());
         let state = shared.lock().await;
-        let execution = &state.executions[&id];
+        let execution = state.locked_execution(id);
         assert!(!execution.masked_inputs[0]);
         assert!(execution.masked_input_events.is_empty());
     }

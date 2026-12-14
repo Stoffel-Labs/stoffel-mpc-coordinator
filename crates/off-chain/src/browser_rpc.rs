@@ -579,11 +579,13 @@ pub async fn coordinator_browser_methods(
                     &state.bindings,
                 )
                 .await?;
-                state
+                let execution = state
                     .coordinator
                     .lock()
                     .await
-                    .browser_execution_status(call.execution_id, &identity)
+                    .execution_state_handle(call.execution_id)?;
+                let status = execution.lock().await.browser_execution_status(&identity);
+                status
             },
         )
         .expect("method name is unique");
@@ -601,11 +603,13 @@ pub async fn coordinator_browser_methods(
             "browser_round",
             |params, state, _| async move {
                 let call: PublicRoundQuery = params.one()?;
-                state
+                let execution = state
                     .coordinator
                     .lock()
                     .await
-                    .browser_round(call.execution_id)
+                    .execution_state_handle(call.execution_id)?;
+                let round = execution.lock().await.browser_round();
+                Ok(round)
             },
         )
         .expect("method name is unique");
@@ -675,11 +679,13 @@ pub async fn coordinator_browser_methods(
                     &state.bindings,
                 )
                 .await?;
-                state
+                let execution = state
                     .coordinator
                     .lock()
                     .await
-                    .browser_output_shares(call.execution_id, &identity)
+                    .execution_state_handle(call.execution_id)?;
+                let shares = execution.lock().await.browser_output_shares(&identity);
+                shares
             },
         )
         .expect("method name is unique");
@@ -689,20 +695,25 @@ pub async fn coordinator_browser_methods(
             "browser_bind_webauthn_identity",
             |params, state, _| async move {
                 let call: BindWebauthnIdentity = params.one()?;
-                let coordinator = state.coordinator.lock().await;
-                let execution = coordinator
-                    .executions
-                    .get(&call.execution_id)
-                    .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
+                let execution = {
+                    let coordinator = state.coordinator.lock().await;
+                    let entry = coordinator
+                        .executions
+                        .get(&call.execution_id)
+                        .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
 
-                // A WebAuthn bind resolves a passkey to an identity named in the registration.
-                // An open execution names none, so there is nothing to resolve against: browsers
-                // join it with `browser_bind_open_identity` instead.
-                if execution.admission() == crate::AdmissionPolicy::Open {
-                    return Err(auth_error(
-                        "this is an open-admission execution: bind with browser_bind_open_identity instead of a passkey",
-                    ));
-                }
+                    // A WebAuthn bind resolves a passkey to an identity named in the registration.
+                    // An open execution names none, so there is nothing to resolve against: browsers
+                    // join it with `browser_bind_open_identity` instead.
+                    if entry.admission() == crate::AdmissionPolicy::Open {
+                        return Err(auth_error(
+                            "this is an open-admission execution: bind with browser_bind_open_identity instead of a passkey",
+                        ));
+                    }
+                    entry.state.clone()
+                };
+                // Only this execution is locked from here on, not the coordinator-wide map.
+                let execution = execution.lock().await;
 
                 // A WebAuthn assertion binds to one specific already-known credential - this
                 // is not a "try every roster entry" scan (that pattern is reserved for cases
@@ -792,7 +803,7 @@ pub async fn coordinator_browser_methods(
                         "this identity has already submitted its input for this execution and cannot bind again",
                     ));
                 }
-                drop(coordinator);
+                drop(execution);
 
                 state
                     .sign_counts
@@ -992,16 +1003,12 @@ pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str
     module.into()
 }
 
-impl CoordinatorRPCServerSharedBase {
+impl crate::CoordinatorExecutionState {
     fn browser_execution_status(
         &self,
-        execution_id: ExecutionId,
         client: &ClientIdentity,
     ) -> RpcResult<BrowserExecutionStatus> {
-        let execution = self
-            .executions
-            .get(&execution_id)
-            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
+        let execution = self;
         let input_indices = execution
             .input_assignments
             .iter()
@@ -1068,22 +1075,15 @@ impl CoordinatorRPCServerSharedBase {
         })
     }
 
-    fn browser_round(&self, execution_id: ExecutionId) -> RpcResult<Round> {
-        self.executions
-            .get(&execution_id)
-            .map(|execution| execution.round)
-            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))
+    fn browser_round(&self) -> Round {
+        self.round
     }
 
     fn browser_output_shares(
         &self,
-        execution_id: ExecutionId,
         client: &ClientIdentity,
     ) -> RpcResult<Option<Vec<crate::EncryptedOutputShares>>> {
-        let execution = self
-            .executions
-            .get(&execution_id)
-            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
+        let execution = self;
         if !execution.output_clients.contains(client) {
             return Err(rpc_error(-32012, "client is not authorized for output"));
         }
@@ -1100,6 +1100,20 @@ impl CoordinatorRPCServerSharedBase {
             .map(|party| client_shares.get(party).cloned().unwrap_or_default())
             .collect();
         Ok(Some(shares))
+    }
+}
+
+impl CoordinatorRPCServerSharedBase {
+    /// The execution's own state, for a caller that then releases the coordinator-wide lock
+    /// before locking just this execution (see `ExecutionEntry`).
+    fn execution_state_handle(
+        &self,
+        execution_id: ExecutionId,
+    ) -> RpcResult<std::sync::Arc<tokio::sync::Mutex<crate::CoordinatorExecutionState>>> {
+        self.executions
+            .get(&execution_id)
+            .map(|entry| entry.state.clone())
+            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))
     }
 }
 
@@ -1942,11 +1956,7 @@ mod tests {
                 min_output_shares: 3,
             })
             .expect("register execution");
-        coordinator
-            .executions
-            .get_mut(&execution_id())
-            .expect("execution")
-            .round = Round::InputMaskReservation;
+        coordinator.locked_execution(execution_id()).round = Round::InputMaskReservation;
         coordinator
     }
 
@@ -2094,20 +2104,19 @@ mod tests {
             .expect("Client B reserves its slot");
 
         let coordinator = shared.lock().await;
-        let a_status = coordinator
-            .browser_execution_status(execution_id(), &client_a)
+        let execution = coordinator.locked_execution(execution_id());
+        let a_status = execution
+            .browser_execution_status(&client_a)
             .expect("Client A status");
-        let b_status = coordinator
-            .browser_execution_status(execution_id(), &client_b)
+        let b_status = execution
+            .browser_execution_status(&client_b)
             .expect("Client B status");
         assert_eq!(a_status.input_indices, vec![0]);
         assert_eq!(b_status.input_indices, vec![1]);
         assert_eq!(a_status.reserved_inputs, 2);
         assert!(a_status.own_input_reserved);
         assert!(b_status.own_input_reserved);
-        assert!(coordinator
-            .browser_execution_status(execution_id(), &vec![99])
-            .is_err());
+        assert!(execution.browser_execution_status(&vec![99]).is_err());
     }
 
     /// Builds the params jsonrpsee's `Methods::call` needs for
@@ -2296,9 +2305,7 @@ mod tests {
         shared
             .lock()
             .await
-            .executions
-            .get_mut(&execution_id())
-            .expect("execution")
+            .locked_execution(execution_id())
             .masked_inputs[0] = true;
 
         let second_assertion =
@@ -2543,11 +2550,8 @@ mod tests {
         // Set up what reserve_mask_indices would otherwise establish, directly - this test is
         // about the submit-time pin, not the reservation flow.
         {
-            let mut coordinator = shared.lock().await;
-            let execution = coordinator
-                .executions
-                .get_mut(&execution_id())
-                .expect("execution");
+            let coordinator = shared.lock().await;
+            let mut execution = coordinator.locked_execution(execution_id());
             execution.round = Round::InputCollection;
             execution.reserved_indices[0] = Some(identity_public_key.clone());
         }
@@ -2706,7 +2710,8 @@ mod tests {
 
         let coordinator = shared.lock().await;
         let status = coordinator
-            .browser_execution_status(execution_id(), &identity)
+            .locked_execution(execution_id())
+            .browser_execution_status(&identity)
             .expect("the bound identity is admitted");
         assert_eq!(status.input_indices, vec![0]);
         let bindings = coordinator.webauthn_bindings.clone();
@@ -2834,7 +2839,8 @@ mod tests {
         let coordinator = shared.lock().await;
         assert!(
             coordinator
-                .browser_execution_status(execution_id(), &uncompressed_public_key(&voter))
+                .locked_execution(execution_id())
+                .browser_execution_status(&uncompressed_public_key(&voter))
                 .is_err(),
             "no failed bind took the slot"
         );
