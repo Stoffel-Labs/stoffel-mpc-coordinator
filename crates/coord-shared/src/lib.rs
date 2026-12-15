@@ -17,34 +17,100 @@ pub mod self_signed_certs;
 /// Things related to JSON-RPC interfaces.
 pub mod rpc;
 
+/// Server pins and the certificate-to-key derivation every identity check uses.
+pub mod pin;
+
+/// The coordinator's node roster, its digest and its receiver check.
+pub mod roster;
+
+/// Client slots, admission policies and the admission errors.
+pub mod admission;
+
+/// Client signatures over masked inputs and node signatures over sealed outputs.
+pub mod signing;
+
 /// Things for testing the coordinator when deployed, using Docker, for example.
 pub mod tests;
 
 use ark_ec::CurveGroup;
 use ark_ff::FftField;
-use ark_serialize::{CanonicalDeserialize, CanonicalSerialize};
+use ark_serialize::{CanonicalDeserialize, CanonicalSerialize, Compress};
+use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::str::FromStr;
 use std::sync::Once;
+use stoffelmpc_mpc::common::share::avss::verify_feldman;
 use stoffelmpc_mpc::common::share::feldman::FeldmanShamirShare;
+use stoffelmpc_mpc::common::share::shamir::Shamirshare;
 use stoffelmpc_mpc::common::share::ShareError;
 use stoffelmpc_mpc::common::SecretSharingScheme;
 use stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::RobustShare;
 use thiserror::Error;
+
+pub use admission::{
+    program_hash_of, AbortReason, AdmissionError, AdmissionPolicy, AdmissionPolicyKind,
+    AssociationRequest, ClientAdmission, ClientAdmissionRecord, ClientAdmissionSet, ClientIndex,
+    ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, ExecutionOutcome, InputRange,
+    OutputRights, PreRegisteredClient, RegistrationError, RegistrationNonce, SubmissionError,
+    UnixSeconds, MAX_CLIENT_SLOTS, MAX_ENTRY_NAME_BYTES, MAX_INPUTS, MAX_INPUTS_PER_SLOT,
+    MAX_MASKED_INPUT_BYTES, MAX_OUTPUTS_PER_SLOT, MAX_SEALED_OUTPUT_BYTES,
+};
+pub use pin::{KeyAlgorithm, PinError, RosterKeys, ServerPin, SpkiDer};
+pub use roster::{
+    NodeCertificateDer, NodeRoster, NodeRosterWire, RosterDigest, RosterDigestParseError,
+    RosterError,
+};
+pub use signing::{
+    masked_inputs_signing_bytes, sealed_output_signing_bytes, sign_with_pkcs8,
+    verify_identity_signature, SignatureError,
+};
+
+/// An MPC party's identity towards the off-chain coordinator and the node RPC listeners: the
+/// `subject_public_key` BIT STRING of its certificate. It is also the HPKE key output shares
+/// are sealed to, so its form cannot change without changing output encryption. Only
+/// canonical encodings are ever derived (`SpkiDer::client_identity`), so its length names its
+/// algorithm: 65 bytes is a P-256 point, 32 an Ed25519 key.
+pub type ClientIdentity = Vec<u8>;
 
 /// Uniquely identifies one MPC program invocation.
 ///
 /// A program hash is deliberately not used as the execution identity: two invocations of the
 /// same program must be able to overlap without sharing coordinator or node state. The all-zero
 /// value is reserved and rejected by persistent/concurrent RPC paths.
+///
+/// The coordinator is the only party that mints one, with [`ExecutionId::new`]: it draws the id
+/// when it registers an execution request and publishes it to the roster, so no node or client
+/// ever proposes an identity of its own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct ExecutionId([u8; 32]);
 
 impl ExecutionId {
+    /// Draws a fresh execution identity from the operating system's random source.
+    ///
+    /// Never zero: the all-zero value is reserved, and the node transport refuses it on the
+    /// wire, so a minted id that happened to be zero would be unusable rather than merely
+    /// unlucky. 32 bytes make an accidental repeat impossible to reach in practice, so the
+    /// coordinator treats a collision with an id it still remembers as a failed random source
+    /// and refuses the registration instead of redrawing.
+    pub fn new() -> Self {
+        let mut bytes = [0u8; 32];
+        loop {
+            // `SystemRandom` reads the OS source (getrandom); it fails only when the kernel has
+            // no random source at all, in which case no key in this process could be trusted
+            // either.
+            SystemRandom::new()
+                .fill(&mut bytes)
+                .expect("the operating system random source is unavailable");
+            if bytes != [0; 32] {
+                return Self(bytes);
+            }
+        }
+    }
+
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -55,6 +121,12 @@ impl ExecutionId {
 
     pub fn is_zero(self) -> bool {
         self.0 == [0; 32]
+    }
+}
+
+impl Default for ExecutionId {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -86,6 +158,20 @@ mod execution_id_tests {
     use super::*;
 
     #[test]
+    fn a_minted_execution_id_is_never_zero_and_never_repeats() {
+        let first = ExecutionId::new();
+        assert!(!first.is_zero());
+        let second = ExecutionId::new();
+        assert!(!second.is_zero());
+        assert_ne!(
+            first, second,
+            "two mints from the OS random source must differ"
+        );
+        assert!(!ExecutionId::default().is_zero());
+        assert_ne!(ExecutionId::default(), ExecutionId::default());
+    }
+
+    #[test]
     fn hex_round_trip_is_strict_and_stable() {
         let id = ExecutionId::from_bytes([0xab; 32]);
         let encoded = id.to_string();
@@ -96,6 +182,22 @@ mod execution_id_tests {
             .parse::<ExecutionId>()
             .is_err());
     }
+}
+
+/// One share, attributed to the roster position of the node that served it.
+#[derive(Clone, Debug)]
+pub struct PositionedShare<S> {
+    pub position: usize,
+    pub share: S,
+}
+
+/// The outcome of one reconstruction attempt over the shares received so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reconstruction<V> {
+    /// Correct whenever at most `t` of the positions supplied corrupt shares.
+    Secret(V),
+    /// Not conclusive yet; more positions may make it so.
+    Pending,
 }
 
 pub trait ShareBound<F: FftField>:
@@ -112,34 +214,44 @@ pub trait ShareBound<F: FftField>:
 
     fn min_shares(t: usize) -> usize;
 
-    /// Validate share metadata against the authenticated sender's roster position.
-    fn valid_output_sender(&self, party_index: usize, n: usize, t: usize) -> bool;
+    /// Smallest `n` this backend reconstructs at: HoneyBadger `3t + 1`, AVSS `2t + 1`.
+    fn min_parties(t: usize) -> usize;
 
-    fn recover_output(shares: &[Self], n: usize, t: usize) -> Result<Self::ValueType, Self::Error> {
-        Self::recover_secret(shares, n, t).map(|(_, value)| value)
-    }
+    /// The share id roster position `position` holds: HoneyBadger `position`, AVSS
+    /// `position + 1`.
+    fn share_id_of_position(position: usize) -> usize;
 
-    /// Reconstructs many secrets in one call. `shares_by_index[k]` is the share set for the
-    /// k-th secret, same semantics as `recover_secret`'s `shares` argument. Callers must only
-    /// use this when every share set in the batch was contributed by the same senders (share
-    /// ids) -- e.g. a client's per-round mask fetch, where each node either answers for the
-    /// whole requested range or not at all -- since implementors are free to assume that.
+    fn share_id(&self) -> usize;
+
+    fn share_degree(&self) -> usize;
+
+    /// `CanonicalSerialize` length of one share at degree `t`, compressed.
+    fn serialized_share_len(t: usize) -> usize;
+
+    /// At most one share per position; the caller refuses a second.
     ///
-    /// The default implementation just calls `recover_secret` once per entry, so implementors
-    /// get this for free; `RobustShare` overrides it with a real batched decoder, for the same
-    /// reason `off-chain` overrides `reserve_mask_indices`/`send_masked_inputs`: reconstructing
-    /// shares one at a time redoes the same fixed-cost interpolation setup for every entry,
-    /// which is what makes clients with many inputs blow past the RPC timeout under load.
-    fn batch_recover_secret(
-        shares_by_index: &[Vec<Self>],
+    /// Every share whose `share_id()` is not `share_id_of_position(position)`, or whose
+    /// `share_degree()` is not `t`, is ignored before the backend-specific decision.
+    fn reconstruct(
+        shares: &[PositionedShare<Self>],
         n: usize,
         t: usize,
-    ) -> Result<Vec<Self::ValueType>, Self::Error> {
-        shares_by_index
-            .iter()
-            .map(|shares| Self::recover_secret(shares, n, t).map(|(_, secret)| secret))
-            .collect()
-    }
+    ) -> Reconstruction<Self::ValueType>;
+}
+
+/// The shares of `shares` that sit at their position's id with degree `t`, each paired with
+/// the roster position it was attributed to.
+fn position_bound_shares<F: FftField, S: ShareBound<F>>(
+    shares: &[PositionedShare<S>],
+    t: usize,
+) -> impl Iterator<Item = (usize, &S)> {
+    shares
+        .iter()
+        .filter(move |positioned| {
+            positioned.share.share_id() == S::share_id_of_position(positioned.position)
+                && positioned.share.share_degree() == t
+        })
+        .map(|positioned| (positioned.position, &positioned.share))
 }
 
 impl<F: FftField> ShareBound<F> for RobustShare<F> {
@@ -156,97 +268,45 @@ impl<F: FftField> ShareBound<F> for RobustShare<F> {
     fn min_shares(t: usize) -> usize {
         2 * t + 1
     }
-    fn valid_output_sender(&self, party_index: usize, n: usize, t: usize) -> bool {
-        party_index < n && self.id == party_index && self.degree == t
+
+    fn min_parties(t: usize) -> usize {
+        3 * t + 1
     }
 
-    fn batch_recover_secret(
-        shares_by_index: &[Vec<Self>],
+    fn share_id_of_position(position: usize) -> usize {
+        position
+    }
+
+    fn share_id(&self) -> usize {
+        self.id
+    }
+
+    fn share_degree(&self) -> usize {
+        self.degree
+    }
+
+    fn serialized_share_len(t: usize) -> usize {
+        RobustShare::new(F::zero(), 0, t).serialized_size(Compress::Yes)
+    }
+
+    /// Robust decoding over every position-bound share, once at least `2t + 1` are present.
+    /// A success needs `2t + 1` shares on one degree-`t` polynomial, at least `t + 1` of them
+    /// honest, and `t + 1` honest points fix the polynomial.
+    fn reconstruct(
+        shares: &[PositionedShare<Self>],
         n: usize,
         t: usize,
-    ) -> Result<Vec<Self::ValueType>, Self::Error> {
-        let Some(degree) = shares_by_index
-            .iter()
-            .find_map(|s| s.first())
-            .map(|s| s.degree)
-        else {
-            return Ok(Vec::new());
-        };
-
-        // Every share set in the batch is assumed to come from the same senders (see the trait
-        // doc comment), so group by sender id once instead of redoing per-sender bookkeeping for
-        // every index. `evals_by_sender[i].1[c]` is that sender's evaluation for chunk `c`.
-        let batch_len = shares_by_index.len();
-        let mut by_sender: HashMap<usize, Vec<F>> = HashMap::new();
-        for (chunk, shares) in shares_by_index.iter().enumerate() {
-            for share in shares {
-                by_sender
-                    .entry(share.id)
-                    .or_insert_with(|| vec![F::zero(); batch_len])[chunk] = share.share[0];
-            }
+    ) -> Reconstruction<Self::ValueType> {
+        let remaining = position_bound_shares::<F, Self>(shares, t)
+            .map(|(_, share)| share.clone())
+            .collect::<Vec<_>>();
+        if remaining.len() < Self::min_shares(t) {
+            return Reconstruction::Pending;
         }
-        let evals_by_sender: Vec<(usize, Vec<F>)> = by_sender.into_iter().collect();
-
-        stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::batch_recover_secret(
-            &evals_by_sender,
-            n,
-            degree,
-            t,
-        )
-        .map(|coeffs_by_index| {
-            coeffs_by_index
-                .into_iter()
-                .map(|coeffs| coeffs[0])
-                .collect()
-        })
-    }
-}
-
-#[cfg(test)]
-mod robust_share_batch_recover_tests {
-    use super::*;
-    use ark_bls12_381::Fr;
-    use ark_std::{test_rng, UniformRand};
-
-    #[test]
-    fn batch_recover_secret_matches_per_index_recover_secret() {
-        let n = 5;
-        let t = 1;
-        let degree = t;
-        let mut rng = test_rng();
-
-        let secrets: Vec<Fr> = (0..10).map(|_| Fr::rand(&mut rng)).collect();
-        let shares_by_index: Vec<Vec<RobustShare<Fr>>> = secrets
-            .iter()
-            .map(|&secret| {
-                let mut shares =
-                    RobustShare::compute_shares(secret, n, degree, None, &mut rng).unwrap();
-                // Same senders for every index: keep only ids 0, 1, 2 (min_shares(1) = 3).
-                shares.retain(|s| s.id < RobustShare::<Fr>::min_shares(t));
-                shares
-            })
-            .collect();
-
-        let batched = RobustShare::batch_recover_secret(&shares_by_index, n, t).unwrap();
-        assert_eq!(
-            batched, secrets,
-            "batched reconstruction must match the original secrets"
-        );
-
-        let per_index: Vec<Fr> = shares_by_index
-            .iter()
-            .map(|shares| RobustShare::recover_secret(shares, n, t).unwrap().1)
-            .collect();
-        assert_eq!(
-            batched, per_index,
-            "batched reconstruction must match the existing per-index recover_secret path"
-        );
-    }
-
-    #[test]
-    fn batch_recover_secret_empty_batch_returns_empty() {
-        let result = RobustShare::<Fr>::batch_recover_secret(&[], 5, 1).unwrap();
-        assert!(result.is_empty());
+        match Self::recover_secret(&remaining, n, t) {
+            Ok((_, secret)) => Reconstruction::Secret(secret),
+            Err(_) => Reconstruction::Pending,
+        }
     }
 }
 
@@ -261,41 +321,66 @@ impl<F: FftField, G: CurveGroup<ScalarField = F>> ShareBound<F> for FeldmanShami
     fn min_shares(t: usize) -> usize {
         t + 1
     }
-    fn valid_output_sender(&self, party_index: usize, n: usize, t: usize) -> bool {
-        if party_index >= n
-            || self.feldmanshare.id != party_index + 1
-            || self.feldmanshare.degree != t
-            || self.commitments.len() != t + 1
-        {
-            return false;
-        }
-        let x = F::from(self.feldmanshare.id as u64);
-        let expected = self
-            .commitments
-            .iter()
-            .rev()
-            .fold(G::zero(), |acc, c| acc * x + c);
-        G::generator() * self.feldmanshare.share[0] == expected
+
+    fn min_parties(t: usize) -> usize {
+        2 * t + 1
     }
 
-    fn recover_output(shares: &[Self], n: usize, t: usize) -> Result<Self::ValueType, Self::Error> {
-        // At most t senders are faulty. A group of t+1 identical polynomial
-        // commitments therefore contains an honest sender and binds the output.
-        for candidate in shares {
-            let matching: Vec<_> = shares
-                .iter()
-                .filter(|share| {
-                    share.commitments == candidate.commitments
-                        && share.feldmanshare.id > 0
-                        && share.valid_output_sender(share.feldmanshare.id - 1, n, t)
-                })
-                .cloned()
-                .collect();
-            if matching.len() > t {
-                return Self::recover_secret(&matching, n, t).map(|(_, value)| value);
+    fn share_id_of_position(position: usize) -> usize {
+        position + 1
+    }
+
+    fn share_id(&self) -> usize {
+        self.feldmanshare.id
+    }
+
+    fn share_degree(&self) -> usize {
+        self.feldmanshare.degree
+    }
+
+    fn serialized_share_len(t: usize) -> usize {
+        FeldmanShamirShare::<F, G> {
+            feldmanshare: Shamirshare::new(F::zero(), 1, t),
+            commitments: vec![G::zero(); t + 1],
+        }
+        .serialized_size(Compress::Yes)
+    }
+
+    /// Groups position-bound shares by the commitment vector each presents, ignores a share
+    /// that does not verify against its own commitments, and interpolates the first group
+    /// with `t + 1` verified members. An honest node presents the honest vector, so a vector
+    /// only the at most `t` corrupt nodes present never gathers `t + 1` members.
+    fn reconstruct(
+        shares: &[PositionedShare<Self>],
+        n: usize,
+        t: usize,
+    ) -> Reconstruction<Self::ValueType> {
+        let mut groups: Vec<(Vec<u8>, Vec<Self>)> = Vec::new();
+        for (position, share) in position_bound_shares::<F, Self>(shares, t) {
+            if !verify_feldman(share.clone(), Self::share_id_of_position(position)) {
+                continue;
+            }
+            let mut commitments = Vec::new();
+            if share
+                .commitments
+                .serialize_compressed(&mut commitments)
+                .is_err()
+            {
+                continue;
+            }
+            match groups.iter_mut().find(|(key, _)| *key == commitments) {
+                Some((_, members)) => members.push(share.clone()),
+                None => groups.push((commitments, vec![share.clone()])),
             }
         }
-        Err(ShareError::InsufficientShares)
+        for (_, members) in groups {
+            if members.len() >= Self::min_shares(t) {
+                if let Ok((_, secret)) = Self::recover_secret(&members, n, t) {
+                    return Reconstruction::Secret(secret);
+                }
+            }
+        }
+        Reconstruction::Pending
     }
 }
 
@@ -308,6 +393,9 @@ pub enum Round {
     MPCExecution,
     OutputDistribution,
     ProgramFinished,
+    /// Terminal: the coordinator aborted the execution at one of its deadlines. No quorum
+    /// reaches it and no proposal targets it; only the deadline sweeper enters it.
+    Aborted,
 }
 
 /// The position of a round in the fixed protocol order. Rounds only ever advance, so this
@@ -321,6 +409,7 @@ pub fn round_index(round: Round) -> u8 {
         Round::MPCExecution => 4,
         Round::OutputDistribution => 5,
         Round::ProgramFinished => 6,
+        Round::Aborted => 7,
     }
 }
 
@@ -333,6 +422,7 @@ pub fn round_before(current: Round) -> Option<Round> {
         Round::MPCExecution => Some(Round::InputCollection),
         Round::OutputDistribution => Some(Round::MPCExecution),
         Round::ProgramFinished => Some(Round::OutputDistribution),
+        Round::Aborted => None,
     }
 }
 
@@ -416,8 +506,8 @@ pub enum CoordinatorError {
     IndexAlreadyReserved(usize),
     #[error("The masked input for index {0:?} has already been sent.")]
     MaskedInputAlreadySent(usize),
-    #[error("Mask reconstruction from {0:?} shares failed.")]
-    MaskReconstructionFailed(usize),
+    #[error("The mask for index {index} could not be reconstructed from the node shares.")]
+    MaskReconstructionFailed { index: u64 },
     #[error("Interaction with Ethereum blockchain failed: {0}")]
     EthereumError(String),
     #[error("U256 value out of range for Fr")]
@@ -454,10 +544,81 @@ pub enum CoordinatorError {
     BindError(String),
     #[error("Failed to connect: {0}")]
     ConnectError(String),
-    #[error("Server did not authenticate as the pinned cohort identity: {0}")]
-    ServerIdentityError(String),
     #[error("TLS configuration error: {0}")]
     TlsConfigError(String),
+    /// The server at `address` presented a key its pin does not admit. Never retried: this
+    /// is the wrong server, not a missing one.
+    #[error("the server at {address} presented a key its pin does not admit")]
+    ServerPinMismatch { address: String },
+    /// A listener was asked to serve state built for another certificate's key.
+    #[error("the listener certificate's key is not the key the coordinator state was built for")]
+    ServerCertificateMismatch,
+    /// Two node RPC addresses answered as the same roster member.
+    #[error("the node RPC server at {address} answered as a roster member another address already answered as")]
+    DuplicateNodeIdentity { address: String },
+    #[error("{given} node RPC addresses were given, but the roster has {n} nodes")]
+    TooManyNodeAddresses { given: usize, n: u64 },
+    #[error("the coordinator served roster {served}, not the expected {expected}")]
+    UnexpectedRosterDigest {
+        served: RosterDigest,
+        expected: RosterDigest,
+    },
+    /// An off-chain client submitted, or asked for outputs, before `associate_client`
+    /// succeeded.
+    #[error("this client has not associated with the execution")]
+    NotAssociated,
+    #[error(
+        "this backend needs at least {required} nodes for threshold {t}, and the roster has {n}"
+    )]
+    TopologyUnsupportedByBackend { n: u64, t: u64, required: u64 },
+    #[error("client slot {client_index}'s outputs seal to {bytes} bytes under this backend, above the {max}-byte bound")]
+    SealedOutputsExceedBound {
+        client_index: ClientIndex,
+        bytes: u64,
+        max: u64,
+    },
+    #[error("output {output} could not be reconstructed from the node items received")]
+    OutputReconstructionFailed { output: u64 },
+    #[error("round {round:?} cannot be proposed or waited for")]
+    RoundNotProposable { round: Round },
+    #[error("execution {execution_id} was aborted by the coordinator: {reason}")]
+    ExecutionAborted {
+        execution_id: ExecutionId,
+        reason: AbortReason,
+    },
+    #[error(transparent)]
+    Pin(#[from] PinError),
+    #[error(transparent)]
+    Roster(#[from] RosterError),
+    #[error(transparent)]
+    Admission(#[from] AdmissionError),
+    #[error(transparent)]
+    Submission(#[from] SubmissionError),
+    #[error(transparent)]
+    Registration(#[from] RegistrationError),
+    #[error(transparent)]
+    Signature(#[from] SignatureError),
+    /// A refusal whose code carries no typed error.
+    #[error("the coordinator refused the call ({refusal:?}): {message}")]
+    Refused {
+        refusal: RpcRefusal,
+        message: String,
+    },
+}
+
+/// The coordinator refusal codes without a typed error in their `data`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RpcRefusal {
+    WrongRound,
+    MaskedInputAlreadySubmitted,
+    IndexNotReserved,
+    OutputSharesAlreadySent,
+    OutputSharesAlreadyRequested,
+    NotParty,
+    ClientAlreadyReserved,
+    ExecutionNotFound,
+    RateLimited,
+    NotOperator,
 }
 
 #[derive(Error, Clone, Debug)]
@@ -476,6 +637,10 @@ pub enum NodeRPCError {
     EthereumError(String),
     #[error("Authentication failed for client with TLS identity {0:?}")]
     AuthenticationFailed(Vec<u8>),
+    /// The execution's admitted reservations are already registered; no reservation can be
+    /// added after them.
+    #[error("Reservations are sealed for this execution")]
+    ReservationsSealed,
 }
 
 static INIT: Once = Once::new();
@@ -490,29 +655,196 @@ pub fn setup_test() {
 }
 
 #[cfg(test)]
-mod output_validation_tests {
+mod share_bound_tests {
     use super::*;
-    use ark_bls12_381::{Fr, G1Projective};
+    use crate::tests::fake_coord::{AvssShareGroupType, AvssShareType, HoneyBadgerShareType};
+    use ark_bls12_381::Fr;
+    use ark_ec::PrimeGroup;
+    use ark_ff::Field;
+    use ark_std::test_rng;
+    use ark_std::UniformRand;
+
+    fn positioned<S: Clone>(shares: &[S]) -> Vec<PositionedShare<S>> {
+        shares
+            .iter()
+            .enumerate()
+            .map(|(position, share)| PositionedShare {
+                position,
+                share: share.clone(),
+            })
+            .collect()
+    }
 
     #[test]
-    fn feldman_output_ignores_invalid_values_and_minority_polynomials() {
-        type Share = FeldmanShamirShare<Fr, G1Projective>;
-        let ids = [1, 2, 3, 4, 5];
-        let mut rng = ark_std::test_rng();
-        let mut shares = Share::compute_shares(Fr::from(7u64), 5, 1, Some(&ids), &mut rng).unwrap();
-        shares[0].feldmanshare.share[0] += Fr::from(1u64);
-        assert!(!shares[0].valid_output_sender(0, 5, 1));
+    fn share_bound_positions_parties_and_sizes_match_the_backends() {
+        for t in [1usize, 2, 5] {
+            assert_eq!(
+                <HoneyBadgerShareType as ShareBound<Fr>>::min_parties(t),
+                3 * t + 1
+            );
+            assert_eq!(<AvssShareType as ShareBound<Fr>>::min_parties(t), 2 * t + 1);
+        }
+        for position in [0usize, 1, 4] {
+            assert_eq!(
+                <HoneyBadgerShareType as ShareBound<Fr>>::share_id_of_position(position),
+                position
+            );
+            assert_eq!(
+                <AvssShareType as ShareBound<Fr>>::share_id_of_position(position),
+                position + 1
+            );
+        }
+
+        // The ids the backends' own share generation hands party `p`.
+        let mut rng = test_rng();
+        let n = 16;
+        let t = 5;
+        let robust =
+            HoneyBadgerShareType::compute_shares(Fr::from(3u64), n, t, None, &mut rng).unwrap();
+        for (position, share) in robust.iter().enumerate() {
+            assert_eq!(
+                share.share_id(),
+                <HoneyBadgerShareType as ShareBound<Fr>>::share_id_of_position(position)
+            );
+            assert_eq!(share.share_degree(), t);
+        }
+        let ids = (0..n)
+            .map(<AvssShareType as ShareBound<Fr>>::share_id_of_position)
+            .collect::<Vec<_>>();
+        let feldman =
+            AvssShareType::compute_shares(Fr::from(3u64), n, t, Some(&ids), &mut rng).unwrap();
+
         assert_eq!(
-            Share::recover_output(&shares, 5, 1).unwrap(),
-            Fr::from(7u64)
+            <HoneyBadgerShareType as ShareBound<Fr>>::serialized_share_len(t),
+            robust[0].serialized_size(Compress::Yes)
         );
-        shares[0] = Share::compute_shares(Fr::from(99u64), 5, 1, Some(&ids), &mut rng)
-            .unwrap()
-            .remove(0);
-        assert!(shares[0].valid_output_sender(0, 5, 1));
         assert_eq!(
-            Share::recover_output(&shares, 5, 1).unwrap(),
-            Fr::from(7u64)
+            <HoneyBadgerShareType as ShareBound<Fr>>::serialized_share_len(t),
+            48
+        );
+        assert_eq!(
+            <AvssShareType as ShareBound<Fr>>::serialized_share_len(t),
+            feldman[0].serialized_size(Compress::Yes)
+        );
+        assert_eq!(
+            <AvssShareType as ShareBound<Fr>>::serialized_share_len(t),
+            344
+        );
+    }
+
+    #[test]
+    fn reconstruction_excludes_relabelled_resized_and_corrupted_shares() {
+        let mut rng = test_rng();
+        let secret = Fr::from(42u64);
+
+        // HoneyBadger, n = 4, t = 1.
+        let (n, t) = (4, 1);
+        let shares = HoneyBadgerShareType::compute_shares(secret, n, t, None, &mut rng).unwrap();
+        let honest = positioned(&shares);
+        assert_eq!(
+            HoneyBadgerShareType::reconstruct(&honest, n, t),
+            Reconstruction::Secret(secret)
+        );
+
+        let mut relabelled = honest.clone();
+        relabelled[3].share.id = 2;
+        assert_eq!(
+            HoneyBadgerShareType::reconstruct(&relabelled, n, t),
+            Reconstruction::Secret(secret),
+            "a share carrying another position's id is ignored, and the other three reconstruct"
+        );
+
+        let mut resized = honest.clone();
+        resized[0].share.degree = 0;
+        assert_eq!(
+            HoneyBadgerShareType::reconstruct(&resized, n, t),
+            Reconstruction::Secret(secret)
+        );
+
+        let mut corrupted = honest.clone();
+        corrupted[1].share.share[0] += Fr::from(1u64);
+        assert_eq!(
+            HoneyBadgerShareType::reconstruct(&corrupted, n, t),
+            Reconstruction::Secret(secret),
+            "one wrong value among four still reconstructs the right secret"
+        );
+
+        assert_eq!(
+            HoneyBadgerShareType::reconstruct(&honest[..2], n, t),
+            Reconstruction::Pending
+        );
+
+        // AVSS, n = 3, t = 1: ids are position + 1.
+        let (n, t) = (3, 1);
+        let ids = [1, 2, 3];
+        let shares = AvssShareType::compute_shares(secret, n, t, Some(&ids), &mut rng).unwrap();
+        let honest = positioned(&shares);
+        assert_eq!(
+            AvssShareType::reconstruct(&honest, n, t),
+            Reconstruction::Secret(secret)
+        );
+
+        // A share carrying another position's id is ignored, both before `verify_feldman`
+        // (the position-binding filter drops it) and by `verify_feldman`'s own
+        // `id == expected_id` check; the honest two still reconstruct.
+        let mut relabelled = honest.clone();
+        relabelled[2].share.feldmanshare.id = 2;
+        assert_eq!(
+            AvssShareType::reconstruct(&relabelled, n, t),
+            Reconstruction::Secret(secret)
+        );
+        assert_eq!(
+            AvssShareType::reconstruct(&relabelled[1..], n, t),
+            Reconstruction::Pending,
+            "only position 1 survives the relabelling, and one share is not t + 1"
+        );
+        assert!(!verify_feldman(
+            relabelled[2].share.clone(),
+            <AvssShareType as ShareBound<Fr>>::share_id_of_position(2),
+        ));
+
+        // A share off its own commitments is ignored; the honest two still reconstruct.
+        let mut off_commitments = honest.clone();
+        off_commitments[0].share.feldmanshare.share[0] += Fr::from(1u64);
+        assert_eq!(
+            AvssShareType::reconstruct(&off_commitments, n, t),
+            Reconstruction::Secret(secret)
+        );
+        assert_eq!(
+            AvssShareType::reconstruct(&off_commitments[..2], n, t),
+            Reconstruction::Pending
+        );
+
+        // A corrupt node at position 0 presents consistent commitments of its own design,
+        // chosen so that honest position 1's share also verifies against them. Its vector
+        // never gathers t + 1 presenters, because position 1 presented the honest vector.
+        let honest_share_1 = shares[1].feldmanshare.share[0];
+        let forged_secret = Fr::rand(&mut rng);
+        // f(x) = a0 + a1 x with f(2) = honest_share_1 and f(0) = forged_secret.
+        let a0 = forged_secret;
+        let a1 = (honest_share_1 - a0) * Fr::from(2u64).inverse().unwrap();
+        let forged_commitments = vec![
+            AvssShareGroupType::generator() * a0,
+            AvssShareGroupType::generator() * a1,
+        ];
+        let forged_value = a0 + a1;
+        let mut with_forgery = honest.clone();
+        with_forgery[0].share =
+            AvssShareType::new(forged_value, 1, t, forged_commitments.clone()).unwrap();
+        let accepted_honest_share =
+            AvssShareType::new(honest_share_1, 2, t, forged_commitments).unwrap();
+        assert!(verify_feldman(
+            accepted_honest_share,
+            <AvssShareType as ShareBound<Fr>>::share_id_of_position(1),
+        ));
+        assert_eq!(
+            AvssShareType::reconstruct(&with_forgery, n, t),
+            Reconstruction::Secret(secret)
+        );
+        assert_eq!(
+            AvssShareType::reconstruct(&with_forgery[..2], n, t),
+            Reconstruction::Pending,
+            "the forged vector has one presenter, the honest vector one: nothing is conclusive"
         );
     }
 }

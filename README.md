@@ -5,7 +5,7 @@
 The workspace contains these libraries:
 
 - [`stoffel-mpc-coordinator-shared`](https://crates.io/crates/stoffel-mpc-coordinator-shared): shared coordinator traits, execution identifiers, protocol rounds, RPC utilities, and test helpers.
-- [`stoffel-mpc-coordinator-off-chain`](https://crates.io/crates/stoffel-mpc-coordinator-off-chain): secure JSON-RPC coordination over mutual TLS for local or non-chain deployments, plus an optional server-authenticated TLS listener for browser clients.
+- [`stoffel-mpc-coordinator-off-chain`](https://crates.io/crates/stoffel-mpc-coordinator-off-chain): secure JSON-RPC coordination over mutual TLS for local or non-chain deployments.
 - `stoffel-mpc-coordinator-on-chain`: Ethereum smart-contract coordination via Alloy and the Stoffel Solidity bindings; currently workspace-only.
 - `stoffel-mpc-coordinator-bins`: deployment and local-development binaries; currently workspace-only.
 
@@ -15,192 +15,50 @@ Add the off-chain coordinator library with:
 
 ```toml
 [dependencies]
-stoffel-mpc-coordinator-off-chain = "0.2.1"
+stoffel-mpc-coordinator-off-chain = "0.3.0"
 ```
 
-The shared crate is pulled in automatically. Depend on `stoffel-mpc-coordinator-shared = "0.2.1"` directly when implementing against transport-independent coordinator traits and types.
+The shared crate is pulled in automatically. Depend on `stoffel-mpc-coordinator-shared = "0.3.0"` directly when implementing against transport-independent coordinator traits and types.
 
 ## Package status
 
-Version `0.2.1` publishes the shared and off-chain libraries. The on-chain and binary crates remain excluded from crates.io because they depend on pinned Stoffel Solidity SDK binding crates from Git.
+Version `0.3.0` publishes the shared and off-chain libraries. It is a breaking release: `0.2.0` and `0.3.0` peers do not interoperate, and the changes are listed in [`CHANGELOG.md`](CHANGELOG.md). The on-chain and binary crates remain excluded from crates.io because they depend on pinned Stoffel Solidity SDK binding crates from Git.
 
-## Deploying the on-chain coordinator
+## Deploying the coordinator
 
 Start Anvil using `anvil`.
 
-Install a mock on-chain coordinator with:
+Install a mock on-chain coordinator with
+`DEPLOY_SK='0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' cargo run --bin deploy-contract -- --eth-node-addr ws://127.0.0.1:8545 --program program.stflb --t 1 --initial-mpc-nodes 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266,0x70997970C51812dc3A010C7d01b50e0d17dc79C8,0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC,0x90F79bf6EB2c4f870365E785982E1f101E93b906,0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65 --output-clients 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`.
+Deployment derives the program hash, input count, and MPC backend threshold from the compiled program manifest.
 
-```sh
-DEPLOY_SK='0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' \
-cargo run --bin deploy-contract -- \
-  --eth-node-addr ws://127.0.0.1:8545 \
-  --program program.stflb \
-  --t 1 \
-  --initial-mpc-nodes 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266,0x70997970C51812dc3A010C7d01b50e0d17dc79C8,0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC,0x90F79bf6EB2c4f870365E785982E1f101E93b906,0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65 \
-  --output-clients 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
-```
+For the off-chain coordinator, generate identities using `cargo run --bin generate-ids -- ids 2 5` (output directory `ids`, 2 clients, 5 nodes).
+Then run the off-chain coordinator. It registers one execution at startup — its program, its
+entry function, its client slot table and its admission policy — and mints that execution's
+256-bit identity itself, printing it as `Minted execution <id> (registration nonce <nonce>)`.
+The identity is the coordinator's to issue: nodes learn it, with everything else they need to run
+the execution, from the node-only `sub_executions` subscription, and clients are told it out of
+band.
 
-`deploy-contract` takes:
+`cargo run --bin run-coord -- --program program.stflb --entry main --server-cert ids/pub/coord.crt --server-key ids/priv/coord.der --t 1 --node-certs ids/pub/nodes/node0.crt,ids/pub/nodes/node1.crt,ids/pub/nodes/node2.crt,ids/pub/nodes/node3.crt,ids/pub/nodes/node4.crt --client-bindings 0=ids/pub/clients/client0.crt --operator-certs ids/pub/operator.crt`. `--operator-certs` names the identities allowed to submit and abort further executions over the authenticated link; with none, the coordinator runs only the execution these flags registered.
 
-| Flag | Description |
-|---|---|
-| `--eth-node-addr` | WebSocket URL of the Ethereum node. |
-| `--program` | Compiled Stoffel program (`.stflb`). |
-| `--t` | Threshold `t`. |
-| `--initial-mpc-nodes` | Comma-separated Ethereum addresses of the MPC nodes. |
-| `--output-clients` | Comma-separated Ethereum addresses of the output clients. Must match the number of output-bearing clients in the program's IO manifest. |
+`--entry` names the function a node calls in the compiled program, and defaults to `main`.
 
-The deployer's private key is read from the `DEPLOY_SK` environment variable. The program hash
-(Keccak-256 of the serialized bytecode) and the input count are derived from the program; the
-minimum number of output shares is derived from `--t` and the manifest's MPC backend (`2t + 1`
-for HoneyBadger, `t + 1` for AVSS). The deployed contract address is printed on success.
+With `--program`, the client slots come from the program's IO manifest (its `client_slot`s must be
+`0..k`), and the registration hash is `program_hash_of` the program bytes; `--hash <64-hex>`
+registers a hash instead, with the slots given as `--client-io <inputs>:<outputs>,…`.
+`--one-off` drains and exits once the retirement quorum of nodes has acknowledged the execution in
+a terminal round; omit it for a standing coordinator.
 
-## Running the off-chain coordinator
+Client admission is chosen per execution with `--admission`:
 
-### Identities
+- `pre-registered` (the default) binds one client certificate to each slot, from
+  `--client-certs <certs>` in slot order or `--client-bindings <slot>=<cert>,…`.
+- `open` lets any certificate holder bind a free slot, first come, first served. Use it only where
+  reaching the coordinator is already access-controlled.
 
-Generate self-signed P-256 identities with the `generate-ids` shell script in the repository root
-(requires `openssl`):
-
-```sh
-./generate-ids ids 2 5   # output directory `ids`, 2 clients, 5 nodes
-```
-
-The output directory must not exist yet. Certificates are written to `ids/pub/{coord.crt,clients/clientN.crt,nodes/nodeN.crt}`
-and DER private keys to `ids/priv/{coord.der,clients/clientN.der,nodes/nodeN.der}`.
-
-The `generate-ids` Rust binary is a lower-level tool that creates a single certificate/key pair:
-`cargo run --bin generate-ids -- --cert coord.crt --key coord.der --subject-alt-names coord`.
-
-### Execution IDs
-
-Every program invocation needs one nonzero 256-bit execution ID (64 hex characters) shared by its
-coordinator, MPC nodes, and clients. The commands below use
-`0000000000000000000000000000000000000000000000000000000000000001` as a readable example;
-use a freshly generated value (for example, `openssl rand -hex 32`) for each real invocation.
-
-### One-off coordinator
-
-```sh
-cargo run --bin run-coord -- \
-  --one-off 0000000000000000000000000000000000000000000000000000000000000000,0000000000000000000000000000000000000000000000000000000000000001 \
-  --server-cert ids/pub/coord.crt --server-key ids/priv/coord.der \
-  --n 5 --t 1 --n-inputs 2 \
-  --initial-mpc-nodes ids/pub/nodes/node0.crt,ids/pub/nodes/node1.crt,ids/pub/nodes/node2.crt,ids/pub/nodes/node3.crt,ids/pub/nodes/node4.crt \
-  --output-clients ids/pub/clients/client0.crt,ids/pub/clients/client1.crt
-```
-
-`--one-off <hash>,<execution-id>` registers that single execution (32-byte hex program hash and
-execution ID) before listening. The coordinator exits once the designated party (the first
-`--initial-mpc-nodes` entry) calls the
-`request_shutdown` RPC method — stoffel-run's `--one-off` mode does this after confirming the
-execution reached `ProgramFinished`; the coordinator does not shut down on the round transition by
-itself. After the request it waits up to `--one-off-shutdown-grace-secs` for every MPC party to
-acknowledge `ProgramFinished`, exiting sooner if all of them do.
-
-Omit `--one-off` to run a standing coordinator that keeps listening and accepts further
-executions via the `register_execution` RPC method. `--program`, `--client-bindings`,
-`--n-inputs`, and `--backend` only take effect together with `--one-off`; a standing coordinator
-ignores them.
-
-### VM-backed client IO
-
-For VM-backed client IO, pass a compiled `.stflb` with an IO manifest and bind logical VM slots to
-off-chain client certificates:
-
-```sh
-cargo run --bin run-coord -- \
-  --one-off 0000000000000000000000000000000000000000000000000000000000000000,0000000000000000000000000000000000000000000000000000000000000001 \
-  --server-cert ids/pub/coord.crt --server-key ids/priv/coord.der \
-  --n 5 --t 1 \
-  --initial-mpc-nodes ids/pub/nodes/node0.crt,ids/pub/nodes/node1.crt,ids/pub/nodes/node2.crt,ids/pub/nodes/node3.crt,ids/pub/nodes/node4.crt \
-  --program program.stflb \
-  --client-bindings 0=ids/pub/clients/client0.crt
-```
-
-With `--program`, the input count is derived from the bound clients' input counts and the output
-clients are the bound clients that have outputs, so `--n-inputs` and `--output-clients` are not
-used for that purpose. If `--client-bindings` is omitted, the `--output-clients` certificates are
-bound to the manifest's client slots in ascending slot order, and their number must equal the
-number of manifest clients. Every manifest slot must be bound, and each identity may be bound to
-only one slot.
-
-The off-chain coordinator also selects the MPC share backend from the `.stflb` manifest. Compile
-programs with `stoffel --mpc-backend honeybadger -b program.stfl` or
-`stoffel --mpc-backend avss -b program.stfl`. Without `--program`, the backend is chosen with
-`--backend` (default `honeybadger`).
-
-### Open admission
-
-By default every client of a one-off execution is named at startup (`--admission
-pre-registered`). With `--admission open`, only the program's client slots are fixed at startup,
-taken from the `--program` manifest (whose `client_slot`s must be exactly `0..k`). Any native mTLS
-client that is not an MPC party then binds a free slot itself with the `associate_client` RPC
-method, first come, first served, until input collection begins:
-
-```sh
-cargo run --bin run-coord -- \
-  --one-off <hash>,<execution-id> \
-  --server-cert ids/pub/coord.crt --server-key ids/priv/coord.der \
-  --n 5 --t 1 \
-  --initial-mpc-nodes ids/pub/nodes/node0.crt,ids/pub/nodes/node1.crt,ids/pub/nodes/node2.crt,ids/pub/nodes/node3.crt,ids/pub/nodes/node4.crt \
-  --program program.stflb \
-  --admission open
-```
-
-`--admission open` requires `--one-off` and `--program`, and refuses `--client-bindings`,
-`--output-clients` and `--n-inputs`. Native clients and browser clients can both join an open
-execution, in any mix: a native client with any certificate (`associate_client`), a browser with
-the key it generated for its session (`browser_bind_open_identity`, see
-[Browser clients](#browser-clients)). Use open admission only where reaching the coordinator is
-already access-controlled, since anyone who completes an mTLS handshake with it, or reaches its
-browser listener, can bind every slot.
-
-### Browser listener
-
-A standing coordinator can additionally serve browser clients over ordinary server-authenticated
-TLS (browsers cannot present TLS client certificates):
-
-```sh
-cargo run --bin run-coord -- \
-  --server-cert ids/pub/coord.crt --server-key ids/priv/coord.der \
-  --n 5 --t 1 \
-  --initial-mpc-nodes ids/pub/nodes/node0.crt,ids/pub/nodes/node1.crt,ids/pub/nodes/node2.crt,ids/pub/nodes/node3.crt,ids/pub/nodes/node4.crt \
-  --browser-addr 0.0.0.0 --browser-port 31416 \
-  --browser-tls-cert-chain fullchain.pem --browser-tls-key privkey.pem \
-  --webauthn-rp-id vote.example.com
-```
-
-The browser certificate chain should be CA-issued: browsers reject a self-signed certificate on a
-WebSocket handshake without offering a prompt. `--browser-addr` is not yet supported together with
-`--one-off`.
-
-### `run-coord` flags
-
-| Flag | Default | Description |
-|---|---|---|
-| `--server-cert` | required | DER certificate of the coordinator (mTLS listener). |
-| `--server-key` | required | DER private key of the coordinator. |
-| `--n` | required | Number of MPC nodes; must equal the number of `--initial-mpc-nodes`. |
-| `--t` | required | Threshold; must be less than `--n`. |
-| `--initial-mpc-nodes` | required | Comma-separated DER certificates of the MPC nodes; identities must be unique. |
-| `--addr` | `127.0.0.1` | Bind address of the mTLS listener. |
-| `--port` | `31415` | Port of the mTLS listener. |
-| `--one-off` | — | `<hash>,<execution-id>`: run exactly one execution, then exit on `request_shutdown`. |
-| `--one-off-shutdown-grace-secs` | `30` | Maximum wait for parties to acknowledge `ProgramFinished` after a shutdown request. |
-| `--n-inputs` | — | Number of inputs; required with `--one-off` when `--program` is not given. |
-| `--output-clients` | — | Comma-separated DER certificates of the output clients (see above for use with `--program`). |
-| `--program` | — | Compiled `.stflb` whose IO manifest determines backend, inputs, and outputs (`--one-off` only). |
-| `--client-bindings` | — | Comma-separated `<client_slot>=<cert>` pairs (`--one-off` with `--program` only). |
-| `--admission` | `pre-registered` | `pre-registered` or `open` (see [Open admission](#open-admission)). |
-| `--backend` | `honeybadger` | `honeybadger` or `avss`; used with `--one-off` when `--program` is not given. |
-| `--browser-addr` | — | Bind address of the browser listener; requires `--browser-tls-cert-chain`, `--browser-tls-key`, and `--webauthn-rp-id`. |
-| `--browser-port` | `31416` | Port of the browser listener. |
-| `--browser-tls-cert-chain` | — | PEM certificate chain (leaf first) for the browser listener. |
-| `--browser-tls-key` | — | PEM private key for the browser listener. |
-| `--webauthn-rp-id` | — | WebAuthn relying party ID: the site's hostname exactly as shown in the browser's URL bar (e.g. `vote.example.com`). |
-| `--client-cert-dir` | — | Directory of registered clients' public-key files (`{client_name}.crt`). |
-| `--client-credential-id-dir` | — | Directory of registered clients' WebAuthn credential IDs (`{client_name}.id`, raw `rawId` bytes). Together with `--client-cert-dir`, lets WebAuthn binding look a credential up directly instead of scanning the roster; if either is missing, the scan is used. |
+`open` requires `--association-deadline-secs` and `--input-deadline-secs`: an execution whose
+slots are not all bound, or whose masked inputs are not all submitted, by then is aborted.
 
 ## Library overview
 
@@ -213,18 +71,16 @@ The coordinator is parameterized as `<F: FftField, S: ShareBound<F>>`, where `S`
 - **`SecretSharingScheme<F>`**: exposes secret reconstruction (`recover_secret`) and share generation (`compute_shares`).
 - **`CanonicalSerialize` / `CanonicalDeserialize`**: shares are transmitted as compressed bytes over JSON-RPC.
 - **`Clone`, `Send`, `'static`**: required for use across async Tokio tasks.
-- **`compute_masked_input`**: subtracts a mask share from a masked input while preserving any per-share metadata.
-- **`min_shares(t)`**: the number of shares needed to reconstruct a secret.
 
 Two concrete share types are provided. Off-chain startup selects between them from the running
 program manifest when `--program` is provided:
 
-| Manifest backend | Share type | `min_shares(t)` | Description |
-|---|---|---|---|
-| `honeybadger` | `RobustShare<F>` | `2t + 1` | Plain Shamir share used by HoneyBadger MPC |
-| `avss` | `FeldmanShamirShare<F, G>` | `t + 1` | Shamir share with group-element commitments for verifiable secret sharing |
+| Manifest backend | Share type | Description |
+|---|---|---|
+| `honeybadger` | `RobustShare<F>` | Plain Shamir share used by HoneyBadger MPC |
+| `avss` | `FeldmanShamirShare<F, G>` | Shamir share with group-element commitments for verifiable secret sharing |
 
-To add a new share type, implement `ShareBound<F>` for it, paying particular attention to `compute_masked_input` and `min_shares`.
+To add a new share type, implement `ShareBound<F>` for it, paying particular attention to `compute_masked_input`, which subtracts a mask share from a masked input while preserving any per-share metadata.
 
 ## Protocol Rounds
 
@@ -234,19 +90,15 @@ Every protocol execution traverses these rounds in order:
 Idle → Preprocessing → InputMaskReservation → InputCollection → MPCExecution → OutputDistribution → ProgramFinished
 ```
 
-Clients and nodes subscribe to round notifications and receive them to stay in sync. In the
-off-chain coordinator, round transitions are decided by vote (see below); on-chain, they are
-driven by calls to the coordinator contract.
+A voting mechanism drives all round transitions. Clients and nodes subscribe to round notifications and receive them to stay in sync.
 
 ## The `Coordinator` Trait
 
 Both on-chain and off-chain coordinators implement `Coordinator<F, S>`, which exposes:
 
-- **Transitioning methods**: `start_preprocessing`, `reserve_input_masks`, `collect_inputs`, `start_mpc`, `send_output`, `finalize`
+- **Transitioning methods**: `start_preprocessing`, `reserve_input_masks`, `collect_inputs`, `start_mpc`, `send_output`, `finalize`, `reset_coord`
 - **Node methods**: `wait_for_round`, `wait_for_indices`, `wait_for_inputs`, `send_output_shares`
-- **Client methods**: `reserve_mask_index`, `reserve_mask_indices`, `send_masked_input`, `send_masked_inputs`, `obtain_outputs`
-
-`reserve_mask_indices` and `send_masked_inputs` have default implementations that loop over their single-item counterparts; the off-chain coordinator overrides them with a single round trip.
+- **Client methods**: `reserve_mask_index`, `send_masked_input`, `obtain_outputs`
 
 ## On-Chain Coordinator
 
@@ -264,53 +116,32 @@ Client identities are Ethereum `Address` values. The on-chain node-side RPC serv
 
 The off-chain coordinator operates over JSON-RPC (WebSockets) with mutual TLS, without any blockchain dependency. It consists of two components:
 
-- **`OffChainCoordinatorServer<C>`**: the coordinator RPC server. It is generic over the connection type `C: RPCServerConnection`, so developers can extend both per-connection state and shared state. `CoordinatorRPCServerConnectionBase` implements the library-provided RPC methods, and `tests::fake_coord::CoordinatorConnection` (aliased as `HoneyBadgerCoordinatorConnection` and `AvssCoordinatorConnection`) is a ready-to-use connection type built on it.
+- **`OffChainCoordinatorServer<C>`**: the coordinator RPC server. It is generic over the connection type `C: RPCServerConnection<Internal = CoordinatorRPCServerSharedBase>`, so developers can extend per-connection state. `OffChainCoordinatorConnection` is the ready-to-use implementation embedders serve.
 - **`OffChainCoordinatorClient<F, S>`**: the RPC client used by both MPC nodes and MPC clients to communicate with the coordinator.
 
 Key behaviors:
 
-- **Executions**: one coordinator serves multiple concurrent executions, each identified by an `ExecutionId` that every RPC call carries. Executions are added with `register_execution` and removed with `retire_execution` (a one-off coordinator registers its single execution at startup).
-- **Round management**: parties propose transitions by calling `transition(execution_id, round)` over RPC. The round advances once a quorum of distinct parties has voted for it (`2t + 1`, capped at `n - t` for liveness and never below `t + 1`), and all subscribers receive the corresponding event.
-- **Index reservation**: clients call `reserve_mask_index(i)` or `reserve_mask_indices(indices)` during `InputMaskReservation`. The event is broadcast to all `sub_reserved_indices` subscribers, including MPC nodes.
-- **Mask-share distribution**: each MPC node runs a `node_rpc::NodeRPCServer`. After learning a client's reserved index from the coordinator, the node delivers its mask share to the client over a dedicated WebSocket subscription authenticated by mTLS. The client collects `min_shares(t)` shares and reconstructs the mask locally.
-- **Output distribution**: MPC nodes HPKE-encrypt their output shares under the client's P-256 public key and call `send_output_shares`. Once the execution's `min_output_shares` (`min_shares(t)` of its backend) have arrived at the coordinator, they are forwarded to the client's `obtain_output_shares` subscription.
-- **Bound VM IO layout**: `.stflb` bytecode can carry a client IO manifest built from `ClientStore.take_share*` and client-output calls. Off-chain startup binds VM `client_slot` values to certificate public keys, derives input-mask capacity from bound input counts, and authorizes output clients from bound output counts. Scalar IO types stay with the SDK/VM manifest and are not interpreted by the coordinator. On-chain contracts/events do not yet carry this layout metadata; equivalent Solidity support is deferred.
-- **Client admission**: an execution is either `AdmissionPolicy::PreRegistered`, with every client named in its `ExecutionRegistration` (the only kind `register_execution` creates), or `AdmissionPolicy::Open`, registered from an `OpenExecutionRegistration` that fixes only the client slots, in-process with `CoordinatorRPCServerSharedBase::register_open_execution` or by an MPC party with the `register_open_execution` RPC method. In an open execution, native clients bind slots with `associate_client` (`CoordinatorAdmissionRPC`) until input collection begins; `InputCollection` (or, without inputs, `MPCExecution`) waits until every slot is bound, and MPC parties read the bound identities, by slot, with `get_client_admissions` once every slot is bound. Browser clients bind open-execution slots with `browser_bind_open_identity`.
-- **Authentication**: all native connections use mutual TLS. The client's identity is the raw public key (the certificate's `subjectPublicKey` bytes), used consistently towards both the coordinator and node RPC servers.
-- **Late-subscriber safety**: the coordinator keeps each execution's event history and replays it to subscribers that join after events have fired.
-- **One-off shutdown**: `request_shutdown` lets the designated party stop a one-off coordinator after it has confirmed the execution finished; standing coordinators reject it.
-
-### Browser clients
-
-`browser_rpc` exposes polling JSON-RPC methods (`browser_round`, `browser_reserve_mask_indices`,
-`browser_submit_masked_inputs`, `browser_output_shares`, ...) on a separate, server-authenticated
-TLS listener started with `OffChainCoordinatorServer::start_coord_with_browser_tls`. Because a
-browser cannot present a TLS client certificate, authenticated requests are signed individually
-with an ephemeral P-256 key and carry a timestamp and a random nonce for replay protection. The
-ephemeral key is bound to a registered client identity through a WebAuthn ceremony
-(`browser_bind_webauthn_identity`), after which the browser acts with the same `ClientIdentity`
-as a native client. MPC nodes expose corresponding browser methods for mask-share delivery.
-
-An open-admission execution names no identities, so a browser joins it without a passkey:
-`browser_bind_open_identity` makes the browser's session ECDSA key (an uncompressed P-256 point)
-its identity and binds it to a free client slot, or to `client_slot` when given, exactly as
-`associate_client` does for a native client. The request is signed by that key over
-`SHA-256("stoffel-browser-open-bind-v1" || execution_id || ecdsa_public_key || ecdh_public_key)`;
-this shows only that the caller holds the key, not who it is. The browser then binds the same
-session to each MPC node with that node's `browser_bind_open_identity`. A pre-registered
-execution refuses `browser_bind_open_identity`, and an open one refuses
-`browser_bind_webauthn_identity`.
+- **Node roster**: the coordinator is built from a `NodeRoster` of node certificates and serves it unchanged for its lifetime through `get_node_roster`. Nodes and clients connect with `CoordinatorLink`, which pins the coordinator's key and fetches and verifies the roster once.
+- **Minted execution identity**: the coordinator draws every execution's 256-bit `ExecutionId` itself when the execution is registered; no caller supplies one. `register_execution` takes an `ExecutionRequest` with no identity in it and returns the `RegisteredExecution` it minted.
+- **Publication to the roster**: roster nodes learn what to run from the node-only `sub_executions` subscription, which publishes `ExecutionNotice::Prepare` for each execution and `Cancel` when one is aborted or forgotten. A subscription opens with a snapshot of every execution the coordinator still wants *that* node to run, closed by `SnapshotComplete`; the snapshot is authoritative in both directions, so a node stops whatever it is running that the snapshot does not name. The snapshot is per node, and it still names an execution the subscriber has not acknowledged even after the retirement quorum and in a terminal round, so a healthy straggler is never told to abandon its own unfinished work. A node that cannot keep up has its stream closed and resubscribes onto a fresh snapshot.
+- **Round management**: parties trigger transitions by calling `transition(Round)` over RPC; all subscribers receive the corresponding event. An execution that misses its association or input deadline ends in the terminal `Round::Aborted`.
+- **Registration and admission**: a registration fixes an execution's program, entry function, client slot table and admission policy (`PreRegistered` or `Open`). Clients bind a slot with `associate_client`, keyed on their mTLS identity; node transport never lists client certificates. A `PreRegistered` entry names the slot it owns, so its position in the list is free to be the execution-local client ordinal a node numbers its clients by.
+- **Index reservation and input**: an admitted client reserves exactly its slot's input range during `InputMaskReservation`, and submits all of its masked inputs in one call signed with its certificate key. Reservations are broadcast to `sub_reserved_indices` subscribers, including MPC nodes.
+- **Mask-share distribution**: each MPC node runs a `node_rpc::NodeRPCServer`, registers the admitted reservations it fetched with `get_client_admissions`, and delivers each mask share only to the certificate that holds its index. The client pins every node by roster membership, attributes each share to the node's roster position, and reconstructs the mask locally.
+- **Output distribution**: MPC nodes HPKE-seal their output shares under the admitted client's P-256 public key, sign them, and call `send_output_shares`; the client's `obtain_output_shares` subscription receives one `SealedOutputShares` per node.
+- **Bound VM IO layout**: `.stflb` bytecode can carry a client IO manifest built from `ClientStore.take_share*` and client-output calls. `run-coord --program` turns its `client_slot`s into the registration's slot table: each slot's input count fixes its input range, and its output count its output rights. Scalar IO types stay with the SDK/VM manifest and are not interpreted by the coordinator. On-chain contracts/events do not yet carry this layout metadata; equivalent Solidity support is deferred.
+- **Authentication**: all connections use TLS 1.3 with mutual authentication, and every client-side connection pins its server's key. The coordinator identifies a caller by its certificate's public key.
+- **Late-subscriber safety**: events and submissions recorded before a subscription opens are replayed to it, in order, before it parks for live items.
 
 ### Extending the coordinator
 
 The off-chain coordinator is split into two RPC trait layers:
 
 1. **`StoffelCoordinatorRPC`**: the developer-facing interface containing only the round-transition methods (`start_preprocessing`, `reserve_input_masks`, etc.). Implement this on a custom connection type to embed application logic into each transition.
-2. **`CoordinatorRPCBase`**: pre-implemented by the library, covering execution registration, round transitions, index reservation, input submission, output distribution, shutdown, and all subscriptions.
-3. **`CoordinatorAdmissionRPC`**: pre-implemented by the library, covering open admission (`register_open_execution`, `associate_client`, `get_client_admissions`). A custom connection type exposes it by merging `CoordinatorAdmissionRPCServer::into_rpc` of its `CoordinatorRPCServerConnectionBase` into its RPC module, as `tests::fake_coord::CoordinatorConnection` does.
+2. **`CoordinatorRPCBase<F, S>`**: pre-implemented by the library, covering index reservation, input submission, output distribution, and all subscriptions.
 
 ## Common Features
 
 - **HPKE encryption**: output shares are encrypted.
-- **Threshold**: secret reconstruction requires `min_shares(t)` shares (`2t + 1` for HoneyBadger, `t + 1` for AVSS); both the coordinator and clients enforce this before forwarding or accepting outputs.
+- **Threshold**: secret reconstruction requires `2t + 1` shares; both the coordinator and clients enforce this before forwarding or accepting outputs.
 - **Testing utilities**: `self_signed_certs` provides `server_cert()` / `client_cert()` helpers. `setup_test()` ensures a default `rustls` crypto provider is available before tests create TLS connections.
