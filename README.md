@@ -32,7 +32,14 @@ Install a mock on-chain coordinator with
 `DEPLOY_SK='0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80' cargo run --bin deploy-contract -- --eth-node-addr ws://127.0.0.1:8545 --program program.stflb --t 1 --initial-mpc-nodes 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266,0x70997970C51812dc3A010C7d01b50e0d17dc79C8,0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC,0x90F79bf6EB2c4f870365E785982E1f101E93b906,0x15d34AAf54267DB7D7c367839AAf71A00a2C6A65 --output-clients 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266`.
 Deployment derives the program hash, input count, and MPC backend threshold from the compiled program manifest.
 
-For the off-chain coordinator, generate identities using `cargo run --bin generate-ids -- ids 2 5` (output directory `ids`, 2 clients, 5 nodes).
+For the off-chain coordinator, generate self-signed P-256 identities with the `generate-ids` shell
+script in the repository root (requires `openssl`): `./generate-ids ids 2 5` (output directory
+`ids`, which must not exist yet, 2 clients, 5 nodes). Certificates are written to
+`ids/pub/{coord.crt,clients/clientN.crt,nodes/nodeN.crt}` and DER private keys to
+`ids/priv/{coord.der,clients/clientN.der,nodes/nodeN.der}`. The `generate-ids` Rust binary is a
+lower-level tool that creates a single certificate/key pair:
+`cargo run --bin generate-ids -- --cert coord.crt --key coord.der --subject-alt-names coord`.
+
 Then run the off-chain coordinator. It registers one execution at startup — its program, its
 entry function, its client slot table and its admission policy — and mints that execution's
 256-bit identity itself, printing it as `Minted execution <id> (registration nonce <nonce>)`.
@@ -59,6 +66,43 @@ Client admission is chosen per execution with `--admission`:
 
 `open` requires `--association-deadline-secs` and `--input-deadline-secs`: an execution whose
 slots are not all bound, or whose masked inputs are not all submitted, by then is aborted.
+
+A pre-registered client is named by its certificate, or, for a browser client that authenticates
+with a passkey, by the passkey's raw public key (an uncompressed P-256 point, the form the client
+catalog stores), which has no certificate.
+
+### Peer authentication
+
+Two independent checks authenticate the native mTLS connections, and both apply by default:
+
+- **Cohort CA.** `--cohort-ca-root <root>` (PEM or DER) makes the listener accept only client
+  certificates (clients, nodes and operators) issued under the cohort's CA; a client library
+  configured with `CohortTrust::PinnedRoot` likewise requires the server's certificate to chain to
+  it and to name the dialed address. A listener on a non-loopback `--addr` requires either
+  `--cohort-ca-root` or `--allow-self-signed-cohort`, which accepts any self-signed certificate
+  and is for local development only.
+- **Server key pin.** Every client connection admits only the key it expects: the coordinator's
+  exact key, or a node of the roster. `ServerPin::Unpinned` opts out, for a caller that does not
+  know the server's key and relies on the cohort CA alone.
+
+### Browser listener
+
+A coordinator can additionally serve browser clients over ordinary server-authenticated TLS
+(browsers cannot present TLS client certificates):
+
+```sh
+cargo run --bin run-coord -- ... \
+  --browser-addr 0.0.0.0 --browser-port 31416 \
+  --browser-tls-cert-chain fullchain.pem --browser-tls-key privkey.pem \
+  --webauthn-rp-id vote.example.com
+```
+
+The browser certificate chain should be CA-issued: browsers reject a self-signed certificate on a
+WebSocket handshake without offering a prompt. `--webauthn-rp-id` is the site's hostname exactly
+as shown in the browser's URL bar, and the nodes' browser listeners must use the same.
+`--client-cert-dir` and `--client-credential-id-dir` (`{client_name}.crt` raw public keys and
+`{client_name}.id` WebAuthn credential IDs) let a passkey bind look its credential up directly
+instead of scanning the execution's pre-registered identities.
 
 ## Library overview
 
@@ -130,8 +174,32 @@ Key behaviors:
 - **Mask-share distribution**: each MPC node runs a `node_rpc::NodeRPCServer`, registers the admitted reservations it fetched with `get_client_admissions`, and delivers each mask share only to the certificate that holds its index. The client pins every node by roster membership, attributes each share to the node's roster position, and reconstructs the mask locally.
 - **Output distribution**: MPC nodes HPKE-seal their output shares under the admitted client's P-256 public key, sign them, and call `send_output_shares`; the client's `obtain_output_shares` subscription receives one `SealedOutputShares` per node.
 - **Bound VM IO layout**: `.stflb` bytecode can carry a client IO manifest built from `ClientStore.take_share*` and client-output calls. `run-coord --program` turns its `client_slot`s into the registration's slot table: each slot's input count fixes its input range, and its output count its output rights. Scalar IO types stay with the SDK/VM manifest and are not interpreted by the coordinator. On-chain contracts/events do not yet carry this layout metadata; equivalent Solidity support is deferred.
-- **Authentication**: all connections use TLS 1.3 with mutual authentication, and every client-side connection pins its server's key. The coordinator identifies a caller by its certificate's public key.
+- **Authentication**: all connections use TLS 1.3 with mutual authentication, and every client-side connection pins its server's key; with a cohort CA root configured, certificates must also chain to it (see [Peer authentication](#peer-authentication)). The coordinator identifies a caller by its certificate's public key.
 - **Late-subscriber safety**: events and submissions recorded before a subscription opens are replayed to it, in order, before it parks for live items.
+
+### Browser clients
+
+`browser_rpc` exposes polling JSON-RPC methods (`browser_execution_status`, `browser_round`,
+`browser_reserve_mask_indices`, `browser_submit_masked_inputs`, `browser_output_shares`, ...) on a
+separate, server-authenticated TLS listener (`OffChainCoordinatorServer::start_coord_with_browser_tls`,
+`NodeRPCServer::start_with_browser_tls`). Because a browser cannot present a TLS client
+certificate, each request is signed with a P-256 session key and carries a timestamp and a random
+nonce for replay protection. A session is bound once per execution, on the coordinator and on each
+node:
+
+- In a pre-registered execution, a WebAuthn assertion by the client's passkey over the session's
+  signing and encryption keys binds them to the pre-registered identity
+  (`browser_bind_webauthn_identity`).
+- In an open execution, the session signing key is itself the identity, and a signature by it over
+  `SHA-256("stoffel-browser-open-bind-v1" || execution_id || ecdsa_public_key || ecdh_public_key)`
+  binds it to a free slot, or to `client_slot` when given (`browser_bind_open_identity`). This
+  shows only that the caller holds the key, not who it is.
+
+The coordinator binds the identity to its slot with `associate_client`, as for a native client. A
+browser signs its masked inputs with the session key, and the submission names that key; a node
+accepts it only for a session its own browser listener bound to the same client in that execution,
+and seals the client's outputs to that session's encryption key. A node that serves browsers hands
+`NodeRPCServer::browser_sessions` to its coordinator client with `with_browser_sessions`.
 
 ### Extending the coordinator
 

@@ -8,6 +8,12 @@ executions down to the roster, and every client joins an execution by per-execut
 instead of being fixed in a registration or a node allowlist. This release is not published or
 tagged yet.
 
+It also carries the unreleased work of the 0.2 line forward onto that model: the cohort CA trust,
+browser clients, batched mask decoding and base64 payloads. Open admission, unreleased on the 0.2
+line as an addition beside pre-registered registrations, is part of the per-execution admission
+below; its party-side `register_open_execution` RPC and `OpenExecutionRegistration` are not carried
+over, since nodes no longer register executions.
+
 ### Breaking changes
 
 `0.2.0` and `0.3.0` peers do not interoperate in either direction, and no compatibility shim is
@@ -79,6 +85,14 @@ offered. Upgrade coordinators, nodes and clients together.
   and `obtain_output_shares` yields one `SealedOutputShares` per node.
 - **Subscriptions.** Every subscription and `sub_round` is gated on roster membership or
   admission, and `InputCollection` (and the zero-input skip) waits for every slot to be bound.
+- **Binary payloads.** Masked inputs, mask shares and sealed outputs (`MaskedInputSubmission`,
+  `AssignedMaskShare`, `SealedOutput`) are `WireBytes`, sent as base64 strings; the JSON
+  integer-array form is refused. Signatures and keys stay byte arrays.
+- **Browser clients.** Browser session tokens act for the one execution they were bound for, a
+  node's `browser_bind_webauthn_identity` names the execution, a bind answers with the slot it
+  bound (`client_admission`), a browser submits its whole range signed by its session key over
+  `masked_inputs_signing_bytes`, and `browser_output_shares` returns sealed per-node items. The
+  browser client library and `stoffel-wasm-client` must match.
 - **Rounds and events.** `Round` gains the terminal `Aborted`; `Event` gains
   `ExecutionAborted`, and `Event::MaskedInputEvent` carries one `MaskedInputSubmission`.
 - **Shutdown and retention.** `request_shutdown` is deleted; a one-off coordinator drains once
@@ -156,6 +170,25 @@ offered. Upgrade coordinators, nodes and clients together.
 - Added client signatures over masked inputs and node signatures over sealed outputs (`signing` module), verified by the coordinator and by their receivers; output shares now arrive one node per message and are reconstructed by roster position.
 - Added association and input deadlines with a deadline sweeper owned by every listener start, the terminal `Round::Aborted`, `Event::ExecutionAborted`, bounded memory of ended executions, and output retention after unanimous retirement.
 - Added `OffChainCoordinatorConnection`, the connection type embedders serve.
+- Added cohort CA trust as a check separate from the server pin, both applied by default:
+  `CohortTrust::PinnedRoot` requires a peer certificate to chain to the cohort's pinned root (a
+  listener checks callers, a client the server), `ServerPin` requires the server's key to be the
+  expected one, and `ServerPin::Unpinned` is the explicit opt-out of the latter. A chain failure
+  is `CoordinatorError::ServerIdentityError`. Listeners and clients gain `*_with_client_identity`
+  and `*_with_server_identity` variants; `run-coord` takes `--cohort-ca-root` or
+  `--allow-self-signed-cohort`, one of which a non-loopback `--addr` requires.
+- Added browser clients on the 0.3.0 model (`browser_rpc`): a coordinator or node started with a
+  `BrowserListener` serves them over server-authenticated TLS. A passkey's WebAuthn assertion binds
+  a session to a pre-registered identity, and under open admission the session key is the
+  identity. A browser signs its masked inputs with its session key; the submission names the key
+  (`MaskedInputSubmission::session_key`), and a node accepts it only for a session its own browser
+  listener bound (`BrowserSessions`, given to its coordinator client with
+  `with_browser_sessions`), and seals that client's outputs to that session's encryption key.
+  `run-coord` takes `--browser-addr`, `--browser-port`, `--browser-tls-cert-chain`,
+  `--browser-tls-key`, `--webauthn-rp-id`, `--client-cert-dir` and `--client-credential-id-dir`,
+  also with `--one-off`, and a passkey's raw P-256 key as a pre-registered client.
+- Added `ShareBound::reconstruct_batch`: `RobustShare` decodes many position-bound entries from the
+  same positions in one robust batch, and a client decodes its mask range that way.
 - Added `NodeRPCServer::register_admitted_reservations_for_execution`, which registers an execution's complete admitted reservation set and seals it: later registrations fail with `NodeRPCError::ReservationsSealed`, and a mask request that can no longer complete (its caller holds no reservation, or an index in its range is unreserved) is dropped if parked and refused with `RangeNotAssignedToCaller` (3) afterwards.
 
 ### Changed
@@ -176,6 +209,24 @@ offered. Upgrade coordinators, nodes and clients together.
 - Removed `run-coord --execution-id`: the coordinator mints the identity.
 - Removed the `register_execution`, `request_shutdown`, `available_input_masks`, `reserve_mask_index`, `submit_masked_input`, `sub_assigned_reserved_indices` and `sub_assigned_masked_inputs` RPC methods, `InputAssignment`, `InputClientRange`, `InputSlotAssignment`, `AssignedMaskedInputEvent`, and the node listener's unassigned `add_reserved_index(es)_for_execution`.
 - Retired error codes 1, 3, 4, 7, 11, 13, 15, 17, 18, 19, 26, 27 and 28.
+
+## 0.2.1 - 2026-11-02
+
+### Added
+
+- Added an optional browser-client listener served over server-authenticated TLS, with per-request P-256 signatures, timestamp/nonce replay protection, and WebAuthn-based binding of ephemeral browser keys to registered client identities (`browser_rpc`, `OffChainCoordinatorServer::start_coord_with_browser_tls`).
+- Added `run-coord` flags `--browser-addr`, `--browser-port`, `--browser-tls-cert-chain`, `--browser-tls-key`, `--webauthn-rp-id`, `--client-cert-dir`, and `--client-credential-id-dir`.
+- Added the `request_shutdown` RPC method and `run-coord --one-off-shutdown-grace-secs`.
+
+### Changed
+
+- One-off coordinators now exit only when the designated party calls `request_shutdown` after the execution reached `ProgramFinished`, then wait a bounded grace period for the remaining parties to acknowledge, instead of shutting down on the round transition itself.
+- Updated the MPC protocol dependency to stoffelcrypto 0.1.2, pinning interprocess 2.4.5 and tokio 1.46.1 to keep the on-chain IPC transport compatible.
+- Exact-pinned the Stoffel registry dependencies (stoffelcrypto =0.1.2, stoffelnet =0.1.1, stoffel-vm-types =0.1.1) so future compatible releases cannot flow into coordinator builds.
+
+### Fixed
+
+- Fixed clients participating in multiple executions, and prevented a client from logging in again after it has submitted its input.
 
 ## 0.2.0 - 2026-08-28
 
