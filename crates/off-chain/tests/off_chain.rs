@@ -22,7 +22,7 @@ use stoffel_mpc_coordinator_off_chain::{
     CoordinatorRPCBaseClient, CoordinatorRPCServerSharedBase, DeliveryHooks, Event,
     ExecutionNotice, ExecutionRegistration, ExecutionRequest, ExecutionSummary,
     OneOffShutdownConfig, PausePoint, PublishedExecution, SealedOutput, SealedOutputShares,
-    DEFAULT_MAX_CONCURRENT_EXECUTIONS, DEFAULT_MAX_ENDED_EXECUTIONS, ROSTER_READ_BURST,
+    WireBytes, DEFAULT_MAX_CONCURRENT_EXECUTIONS, DEFAULT_MAX_ENDED_EXECUTIONS, ROSTER_READ_BURST,
     SUMMARY_READ_BURST,
 };
 use stoffel_mpc_coordinator_shared::rpc::{caller_identity, RPCServerConnection, RpcServerLimits};
@@ -430,8 +430,8 @@ fn signed_output(
             &bytes,
         )
         .unwrap(),
-        encapsulated_key,
-        ciphertext,
+        encapsulated_key: WireBytes(encapsulated_key),
+        ciphertext: WireBytes(ciphertext),
     }
 }
 
@@ -2543,7 +2543,7 @@ async fn a_submission_must_cover_the_admitted_range_once_within_bounds_and_signe
                 &raw,
                 execution_id,
                 first_index,
-                inputs,
+                inputs.into_iter().map(WireBytes).collect(),
                 signature,
             )
             .await
@@ -2636,7 +2636,10 @@ async fn a_submission_must_cover_the_admitted_range_once_within_bounds_and_signe
     };
     assert_eq!(submission.client, identity_of(&submitter));
     assert_eq!(submission.first_index, 0);
-    assert_eq!(submission.masked_inputs, inputs);
+    assert_eq!(
+        submission.masked_inputs,
+        inputs.into_iter().map(WireBytes).collect::<Vec<_>>()
+    );
     assert_eq!(submission.signature, signature);
 }
 
@@ -2872,7 +2875,7 @@ async fn sealed_outputs_are_bounded_signed_and_delivered_one_node_per_message() 
         .unwrap()
         .unwrap();
     assert_eq!(first.node_position, 0);
-    assert_eq!(first.sealed.ciphertext, vec![0xa0]);
+    assert_eq!(first.sealed.ciphertext, WireBytes(vec![0xa0]));
     send(2, slot0, item(2, 2, vec![0xa2])).await.unwrap();
     let second = tokio::time::timeout(Duration::from_secs(2), waiter.next())
         .await
@@ -3069,8 +3072,8 @@ async fn a_client_reconstructs_despite_a_relabelled_or_corrupted_node_share() {
                     &bytes,
                 )
                 .unwrap(),
-                encapsulated_key,
-                ciphertext,
+                encapsulated_key: WireBytes(encapsulated_key),
+                ciphertext: WireBytes(ciphertext),
             },
         }
     };
@@ -3084,7 +3087,7 @@ async fn a_client_reconstructs_despite_a_relabelled_or_corrupted_node_share() {
         bytes
     };
     let mut undecryptable = sealed_item(2, 2, &serialized(2));
-    undecryptable.sealed.ciphertext[0] ^= 0xff;
+    undecryptable.sealed.ciphertext.0[0] ^= 0xff;
     let bytes = sealed_output_signing_bytes(
         execution_id,
         nonce,

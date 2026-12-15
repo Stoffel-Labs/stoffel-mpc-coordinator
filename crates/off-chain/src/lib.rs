@@ -99,10 +99,86 @@ pub struct AssignedMaskReservation {
     pub input_ordinal: u64,
 }
 
+/// Binary JSON-RPC payload encoded as base64 instead of an integer array.
+///
+/// Masked inputs, mask shares and sealed outputs are the payloads that grow with a client's
+/// input and output counts; as JSON integer arrays they cost several bytes per byte to send and
+/// parse. Authentication fields (signatures, keys) stay byte arrays. Accepting the integer-array
+/// form as well would let those payloads stay on the slow path unnoticed, so it is refused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct WireBytes(pub Vec<u8>);
+
+impl WireBytes {
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+
+    pub fn into_inner(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl AsRef<[u8]> for WireBytes {
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for WireBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl From<Vec<u8>> for WireBytes {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
+impl From<WireBytes> for Vec<u8> {
+    fn from(bytes: WireBytes) -> Self {
+        bytes.0
+    }
+}
+
+impl Serialize for WireBytes {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use base64::Engine as _;
+        serializer.serialize_str(&base64::engine::general_purpose::STANDARD.encode(&self.0))
+    }
+}
+
+impl<'de> Deserialize<'de> for WireBytes {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Base64Visitor;
+
+        impl serde::de::Visitor<'_> for Base64Visitor {
+            type Value = WireBytes;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a base64 string")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<WireBytes, E> {
+                use base64::Engine as _;
+                base64::engine::general_purpose::STANDARD
+                    .decode(value)
+                    .map(WireBytes)
+                    .map_err(E::custom)
+            }
+        }
+
+        deserializer.deserialize_str(Base64Visitor)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssignedMaskShare {
     pub reserved_index: u64,
-    pub share_bytes: Vec<u8>,
+    pub share_bytes: WireBytes,
 }
 
 /// The reservations an agreed admission set implies: every index of every record's input
@@ -309,7 +385,7 @@ pub struct ExecutionSummary {
 pub struct MaskedInputSubmission {
     pub client: ClientIdentity,
     pub first_index: u64,
-    pub masked_inputs: Vec<Vec<u8>>,
+    pub masked_inputs: Vec<WireBytes>,
     /// The client's signature over `masked_inputs_signing_bytes`.
     pub signature: Vec<u8>,
 }
@@ -317,8 +393,8 @@ pub struct MaskedInputSubmission {
 /// `send_output_shares`' parameter: one node's sealed output shares for one client.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SealedOutput {
-    pub encapsulated_key: Vec<u8>,
-    pub ciphertext: Vec<u8>,
+    pub encapsulated_key: WireBytes,
+    pub ciphertext: WireBytes,
     /// The sending node's signature over `sealed_output_signing_bytes`.
     pub signature: Vec<u8>,
 }
@@ -1115,7 +1191,7 @@ pub mod node_rpc {
                 .ok_or(NodeRPCError::IndexNotAdded)?;
             Ok(AssignedMaskShare {
                 reserved_index,
-                share_bytes: share_bytes.to_vec(),
+                share_bytes: super::WireBytes(share_bytes.to_vec()),
             })
         }
 
@@ -1556,7 +1632,7 @@ pub trait CoordinatorRPCBase {
         &self,
         execution_id: ExecutionId,
         first_index: u64,
-        masked_inputs: Vec<Vec<u8>>,
+        masked_inputs: Vec<WireBytes>,
         signature: Vec<u8>,
     ) -> RpcResult<()>;
 
@@ -4001,7 +4077,7 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
         &self,
         execution_id: ExecutionId,
         first_index: u64,
-        masked_inputs: Vec<Vec<u8>>,
+        masked_inputs: Vec<WireBytes>,
         signature: Vec<u8>,
     ) -> RpcResult<()> {
         // Snapshot and the state checks.
@@ -5227,7 +5303,7 @@ impl<F: FftField, S: ShareBound<F>> Coordinator<F, S> for OffChainCoordinatorCli
             self.rpc(),
             self.execution_id,
             range.start,
-            masked_inputs,
+            masked_inputs.into_iter().map(WireBytes).collect(),
             signature,
         )
         .await
@@ -5431,8 +5507,8 @@ impl<F: FftField, S: ShareBound<F>> Coordinator<F, S> for OffChainCoordinatorCli
             self.execution_id,
             record.client_index,
             SealedOutput {
-                encapsulated_key,
-                ciphertext,
+                encapsulated_key: WireBytes(encapsulated_key),
+                ciphertext: WireBytes(ciphertext),
                 signature,
             },
         )
@@ -5468,7 +5544,7 @@ mod wire_tests {
         let submission = MaskedInputSubmission {
             client: vec![4; 65],
             first_index: 3,
-            masked_inputs: vec![vec![1, 2], vec![3]],
+            masked_inputs: vec![WireBytes(vec![1, 2]), WireBytes(vec![3])],
             signature: vec![9; 72],
         };
         assert_eq!(
@@ -5533,7 +5609,7 @@ mod wire_tests {
                 client: identity.clone(),
                 first_index: MAX_INPUTS - MAX_INPUTS_PER_SLOT,
                 masked_inputs: vec![
-                    vec![0xff; MAX_MASKED_INPUT_BYTES as usize];
+                    WireBytes(vec![0xff; MAX_MASKED_INPUT_BYTES as usize]);
                     MAX_INPUTS_PER_SLOT as usize
                 ],
                 signature: signature.clone(),
@@ -5558,8 +5634,8 @@ mod wire_tests {
         let item = SealedOutputShares {
             node_position: u32::MAX,
             sealed: SealedOutput {
-                encapsulated_key: vec![0xff; 65],
-                ciphertext: vec![0xff; MAX_SEALED_OUTPUT_BYTES as usize],
+                encapsulated_key: WireBytes(vec![0xff; 65]),
+                ciphertext: WireBytes(vec![0xff; MAX_SEALED_OUTPUT_BYTES as usize]),
                 signature,
             },
         };
@@ -5638,5 +5714,35 @@ mod read_rate_limiter_tests {
                  per link opened, which no caller chooses, while a summary read is a request"
             )
         };
+    }
+}
+
+#[cfg(test)]
+mod wire_bytes_tests {
+    use super::*;
+
+    #[test]
+    fn byte_payloads_are_base64_and_integer_arrays_are_refused() {
+        let submission = MaskedInputSubmission {
+            client: vec![4; 65],
+            first_index: 0,
+            masked_inputs: vec![WireBytes(vec![1, 2, 3])],
+            signature: vec![9],
+        };
+        let json = serde_json::to_value(&submission).unwrap();
+        assert_eq!(json["masked_inputs"], serde_json::json!(["AQID"]));
+        assert_eq!(
+            serde_json::from_value::<MaskedInputSubmission>(json).unwrap(),
+            submission
+        );
+
+        let share: AssignedMaskShare =
+            serde_json::from_value(serde_json::json!({"reserved_index": 0, "share_bytes": "Bw=="}))
+                .unwrap();
+        assert_eq!(share.share_bytes, WireBytes(vec![7]));
+        assert!(serde_json::from_value::<AssignedMaskShare>(
+            serde_json::json!({"reserved_index": 0, "share_bytes": [7]})
+        )
+        .is_err());
     }
 }

@@ -83,16 +83,16 @@ pub fn verify_identity_signature(
 ///     len as u64                                  8 bytes little-endian
 ///     bytes                                       len bytes
 /// ```
-pub fn masked_inputs_signing_bytes(
+pub fn masked_inputs_signing_bytes<B: AsRef<[u8]>>(
     execution_id: ExecutionId,
     registration_nonce: RegistrationNonce,
     client_index: ClientIndex,
     first_index: u64,
-    masked_inputs: &[Vec<u8>],
+    masked_inputs: &[B],
 ) -> Vec<u8> {
     let inputs_len = masked_inputs
         .iter()
-        .map(|input| 8 + input.len())
+        .map(|input| 8 + input.as_ref().len())
         .sum::<usize>();
     let mut bytes =
         Vec::with_capacity(MASKED_INPUTS_DOMAIN.len() + 2 * 32 + 4 + 8 + 8 + inputs_len);
@@ -103,6 +103,7 @@ pub fn masked_inputs_signing_bytes(
     bytes.extend_from_slice(&first_index.to_le_bytes());
     bytes.extend_from_slice(&(masked_inputs.len() as u64).to_le_bytes());
     for input in masked_inputs {
+        let input = input.as_ref();
         bytes.extend_from_slice(&(input.len() as u64).to_le_bytes());
         bytes.extend_from_slice(input);
     }
