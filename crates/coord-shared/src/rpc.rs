@@ -1,4 +1,5 @@
 use crate::pin::{PinError, SpkiDer};
+use crate::self_signed_certs::CohortTrust;
 use crate::{self_signed_certs, ClientIdentity, CoordinatorError};
 use hyper_util::rt::TokioIo;
 use hyper_util::service::TowerToHyperService;
@@ -421,6 +422,8 @@ async fn close_when_idle(
 /// Connections are bounded before the handshake (in total and per source address, and in
 /// time), and after it by the identity's capacity class and per identity. A caller whose
 /// certificate `caller_identity` refuses is disconnected before any RPC module is built.
+///
+/// Accepts any self-signed client certificate; see [`start_coord_with_client_identity`].
 pub async fn start_coord<T: RPCServerConnection>(
     addr: &str,
     port: u16,
@@ -429,8 +432,31 @@ pub async fn start_coord<T: RPCServerConnection>(
     rpc_server_data: Arc<Mutex<T::Internal>>,
     limits: RpcServerLimits,
 ) -> Result<RPCServerHandle, CoordinatorError> {
+    start_coord_with_client_identity::<T>(
+        addr,
+        port,
+        cert_der,
+        key_der,
+        rpc_server_data,
+        limits,
+        CohortTrust::DevSelfSigned,
+    )
+    .await
+}
+
+/// [`start_coord`], authenticating client certificates according to `client_identity`.
+pub async fn start_coord_with_client_identity<T: RPCServerConnection>(
+    addr: &str,
+    port: u16,
+    cert_der: Vec<u8>,
+    key_der: Vec<u8>,
+    rpc_server_data: Arc<Mutex<T::Internal>>,
+    limits: RpcServerLimits,
+    client_identity: CohortTrust,
+) -> Result<RPCServerHandle, CoordinatorError> {
     let full_addr = format!("{}:{}", addr, port);
-    let tls_config = self_signed_certs::server_tls_config(cert_der, key_der)?;
+    let tls_config =
+        self_signed_certs::server_tls_config_with_mode(cert_der, key_der, client_identity)?;
     let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
     let listener = TcpListener::bind(&full_addr)
         .await

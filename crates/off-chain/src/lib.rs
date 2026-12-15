@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
+use stoffel_mpc_coordinator_shared::self_signed_certs::CohortTrust;
 pub use stoffel_mpc_coordinator_shared::ClientIdentity;
 use stoffel_mpc_coordinator_shared::{
     masked_inputs_signing_bytes, round_before, round_index,
@@ -350,7 +351,7 @@ pub mod node_rpc {
     use std::sync::Arc;
     use stoffel_mpc_coordinator_shared::{
         rpc::{CapacityClass, RPCServerHandle, RpcServerLimits},
-        self_signed_certs::{connect_roster_legs, NODE_LEG_CONNECT_TIMEOUT},
+        self_signed_certs::{connect_roster_legs_with_mode, CohortTrust, NODE_LEG_CONNECT_TIMEOUT},
         CoordinatorError, ExecutionId, NodeRPCError, NodeRoster, PositionedShare, Reconstruction,
         ShareBound,
     };
@@ -437,14 +438,36 @@ pub mod node_rpc {
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
         ) -> Result<Self, CoordinatorError> {
+            Self::start_rpc_client_for_execution_with_server_identity(
+                roster,
+                addrs,
+                execution_id,
+                cert_der,
+                key_der,
+                CohortTrust::DevSelfSigned,
+            )
+            .await
+        }
+
+        /// [`Self::start_rpc_client_for_execution`], additionally requiring every node's
+        /// certificate to pass `server_identity`; a leg whose certificate fails it is dropped.
+        pub async fn start_rpc_client_for_execution_with_server_identity(
+            roster: &NodeRoster,
+            addrs: Vec<(String, u16)>,
+            execution_id: ExecutionId,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            server_identity: CohortTrust,
+        ) -> Result<Self, CoordinatorError> {
             let n = usize::try_from(roster.n()).map_err(|_| CoordinatorError::U64ToUsizeError)?;
             let t = usize::try_from(roster.t()).map_err(|_| CoordinatorError::U64ToUsizeError)?;
-            let legs = connect_roster_legs(
+            let legs = connect_roster_legs_with_mode(
                 roster,
                 &addrs,
                 &cert_der,
                 &key_der,
                 NODE_LEG_CONNECT_TIMEOUT,
+                server_identity,
             )
             .await?
             .into_iter()
@@ -598,21 +621,45 @@ pub mod node_rpc {
     }
 
     impl NodeRPCServer {
+        /// Starts the native mTLS listener, accepting any self-signed client certificate
+        /// ([`CohortTrust::DevSelfSigned`]).
         pub async fn start(
             addr: &str,
             port: u16,
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
         ) -> Result<Self, CoordinatorError> {
+            Self::start_with_client_identity(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                CohortTrust::DevSelfSigned,
+            )
+            .await
+        }
+
+        /// Starts the native mTLS listener, authenticating client certificates according to
+        /// `client_identity`.
+        pub async fn start_with_client_identity(
+            addr: &str,
+            port: u16,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            client_identity: CohortTrust,
+        ) -> Result<Self, CoordinatorError> {
             let rpc_server_data = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
             let server_handle =
-                stoffel_mpc_coordinator_shared::rpc::start_coord::<NodeRPCServerImpl>(
+                stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<
+                    NodeRPCServerImpl,
+                >(
                     addr,
                     port,
                     cert_der,
                     key_der,
                     rpc_server_data.clone(),
                     RpcServerLimits::default(),
+                    client_identity,
                 )
                 .await?;
             Ok(Self {
@@ -629,7 +676,28 @@ pub mod node_rpc {
             cert_der: Vec<u8>,
             key_der: Vec<u8>,
         ) -> Result<Self, CoordinatorError> {
-            let server = Self::start(addr, port, cert_der, key_der).await?;
+            Self::start_for_execution_with_client_identity(
+                addr,
+                port,
+                execution_id,
+                cert_der,
+                key_der,
+                CohortTrust::DevSelfSigned,
+            )
+            .await
+        }
+
+        pub async fn start_for_execution_with_client_identity(
+            addr: &str,
+            port: u16,
+            execution_id: ExecutionId,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            client_identity: CohortTrust,
+        ) -> Result<Self, CoordinatorError> {
+            let server =
+                Self::start_with_client_identity(addr, port, cert_der, key_der, client_identity)
+                    .await?;
             server.register_execution(execution_id).await?;
             Ok(server)
         }
@@ -4430,13 +4498,39 @@ impl CoordinatorLink {
         cert_der: Vec<u8>,
         key_der: Vec<u8>,
     ) -> Result<Self, CoordinatorError> {
+        Self::connect_with_server_identity(
+            addr,
+            port,
+            &ServerPin::Exact(coordinator.clone()),
+            expected_roster_digest,
+            cert_der,
+            key_der,
+            CohortTrust::DevSelfSigned,
+        )
+        .await
+    }
+
+    /// [`Self::connect`] with the two server checks given separately: `pin` (the coordinator's
+    /// key, or `ServerPin::Unpinned`) and `server_identity` (the cohort CA chain, or
+    /// `CohortTrust::DevSelfSigned`). A certificate failing the chain check is
+    /// `ServerIdentityError`, a key failing the pin `ServerPinMismatch`.
+    pub async fn connect_with_server_identity(
+        addr: &str,
+        port: u16,
+        pin: &ServerPin,
+        expected_roster_digest: Option<RosterDigest>,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        server_identity: CohortTrust,
+    ) -> Result<Self, CoordinatorError> {
         let own_spki = SpkiDer::from_certificate_der(&cert_der)?;
-        let connection = stoffel_mpc_coordinator_shared::self_signed_certs::setup_client(
+        let connection = stoffel_mpc_coordinator_shared::self_signed_certs::setup_client_with_mode(
             addr,
             port,
             cert_der,
             key_der.clone(),
-            &ServerPin::Exact(coordinator.clone()),
+            pin,
+            server_identity,
         )
         .await?;
         let wire = CoordinatorRPCBaseClient::get_node_roster(&connection.client)
@@ -4540,18 +4634,43 @@ where
         key_der: Vec<u8>,
         limits: RpcServerLimits,
     ) -> Result<Self, CoordinatorError> {
-        check_served_certificate(&shared, &cert_der)?;
-        let state = Arc::new(Mutex::new(shared));
-        let sweeper = SweeperHandle(spawn_deadline_sweeper(state.clone()));
-        let server_handle = stoffel_mpc_coordinator_shared::rpc::start_coord::<C>(
+        Self::start_coord_with_client_identity(
+            shared,
             addr,
             port,
             cert_der,
             key_der,
-            state.clone(),
             limits,
+            CohortTrust::DevSelfSigned,
         )
-        .await?;
+        .await
+    }
+
+    /// [`Self::start_coord`], authenticating client certificates according to
+    /// `client_identity`.
+    pub async fn start_coord_with_client_identity(
+        shared: CoordinatorRPCServerSharedBase,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        limits: RpcServerLimits,
+        client_identity: CohortTrust,
+    ) -> Result<Self, CoordinatorError> {
+        check_served_certificate(&shared, &cert_der)?;
+        let state = Arc::new(Mutex::new(shared));
+        let sweeper = SweeperHandle(spawn_deadline_sweeper(state.clone()));
+        let server_handle =
+            stoffel_mpc_coordinator_shared::rpc::start_coord_with_client_identity::<C>(
+                addr,
+                port,
+                cert_der,
+                key_der,
+                state.clone(),
+                limits,
+                client_identity,
+            )
+            .await?;
         Ok(Self {
             addr: String::from(addr),
             state,
@@ -4584,7 +4703,42 @@ where
         shutdown: OneOffShutdownConfig,
         limits: RpcServerLimits,
     ) -> Result<(), CoordinatorError> {
-        let server = Self::start_coord(shared, addr, port, cert_der, key_der, limits).await?;
+        Self::start_coord_one_off_with_client_identity(
+            shared,
+            addr,
+            port,
+            cert_der,
+            key_der,
+            shutdown,
+            limits,
+            CohortTrust::DevSelfSigned,
+        )
+        .await
+    }
+
+    /// [`Self::start_coord_one_off`], authenticating client certificates according to
+    /// `client_identity`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_coord_one_off_with_client_identity(
+        shared: CoordinatorRPCServerSharedBase,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        shutdown: OneOffShutdownConfig,
+        limits: RpcServerLimits,
+        client_identity: CohortTrust,
+    ) -> Result<(), CoordinatorError> {
+        let server = Self::start_coord_with_client_identity(
+            shared,
+            addr,
+            port,
+            cert_der,
+            key_der,
+            limits,
+            client_identity,
+        )
+        .await?;
         let state = server.state();
         CoordinatorRPCServerSharedBase::watch_for_retirement_quorum(
             state.clone(),
@@ -4689,6 +4843,31 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
             expected_roster_digest,
             cert_der,
             key_der,
+        )
+        .await?;
+        Ok(Self::from_link(link, execution_id))
+    }
+
+    /// `CoordinatorLink::connect_with_server_identity` + `from_link`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_rpc_client_for_execution_with_server_identity(
+        addr: &str,
+        port: u16,
+        pin: &ServerPin,
+        expected_roster_digest: Option<RosterDigest>,
+        execution_id: ExecutionId,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        server_identity: CohortTrust,
+    ) -> Result<Self, CoordinatorError> {
+        let link = CoordinatorLink::connect_with_server_identity(
+            addr,
+            port,
+            pin,
+            expected_roster_digest,
+            cert_der,
+            key_der,
+            server_identity,
         )
         .await?;
         Ok(Self::from_link(link, execution_id))

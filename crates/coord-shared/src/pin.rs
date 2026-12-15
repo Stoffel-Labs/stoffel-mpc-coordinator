@@ -166,6 +166,10 @@ pub enum ServerPin {
     Exact(SpkiDer),
     /// A node RPC listener: any one member of the node roster.
     RosterNode(RosterKeys),
+    /// Any key: the explicit opt-out of pinning, for a caller that does not know the server's
+    /// key. Only `CohortTrust::PinnedRoot`, if configured, then authenticates the server; with
+    /// `CohortTrust::DevSelfSigned` nothing does, so that combination is for local development.
+    Unpinned,
 }
 
 /// Non-empty by construction: the field is private and the only constructor is
@@ -182,6 +186,7 @@ impl ServerPin {
         match self {
             Self::Exact(pinned) => pinned == spki,
             Self::RosterNode(RosterKeys(members)) => members.contains(spki),
+            Self::Unpinned => true,
         }
     }
 }

@@ -16,6 +16,7 @@ use stoffel_mpc_coordinator_off_chain::{
     OffChainCoordinatorServer, OneOffShutdownConfig, DEFAULT_ONE_OFF_SHUTDOWN_GRACE,
 };
 use stoffel_mpc_coordinator_shared::rpc::{caller_identity, RpcServerLimits};
+use stoffel_mpc_coordinator_shared::self_signed_certs::{parse_ca_root, CohortTrust};
 use stoffel_mpc_coordinator_shared::{
     program_hash_of, AdmissionPolicy, ClientIdentity, ClientIndex, ClientSlotSpec, ClientSlotTable,
     CoordinatorError, ExecutionDeadlines, NodeCertificateDer, NodeRoster, PinError,
@@ -121,6 +122,18 @@ struct Args {
     /// Listen port.
     #[arg(long, default_value_t = 31415)]
     port: u16,
+
+    /// Pinned cohort CA root certificate (PEM or DER). The native mTLS listener then accepts
+    /// only client certificates (clients, nodes and operators) issued under this root. Required
+    /// when --addr is not a loopback address, unless --allow-self-signed-cohort is given.
+    #[arg(long, conflicts_with = "allow_self_signed_cohort")]
+    cohort_ca_root: Option<String>,
+
+    /// Accept any self-signed client certificate on the native mTLS listener. Verifies nothing
+    /// beyond key possession; local development only. Implied when --addr is a loopback address
+    /// and --cohort-ca-root is not given.
+    #[arg(long)]
+    allow_self_signed_cohort: bool,
 }
 
 /// Why `run-coord` refuses to start. Every variant exits 2.
@@ -163,8 +176,40 @@ enum RunCoordError {
         "--association-deadline-secs and --input-deadline-secs are given together or not at all"
     )]
     PartialDeadlines,
+    #[error("invalid --cohort-ca-root {path}: {reason}")]
+    CohortRoot { path: String, reason: String },
+    #[error(
+        "listening on non-loopback address '{addr}' requires --cohort-ca-root <path> to \
+         authenticate client certificates (or --allow-self-signed-cohort for local development \
+         only)"
+    )]
+    CohortTrustUnchosen { addr: String },
     #[error(transparent)]
     Coordinator(#[from] CoordinatorError),
+}
+
+/// How the native listener authenticates client certificates.
+fn client_identity_mode(args: &Args) -> Result<CohortTrust, RunCoordError> {
+    if let Some(path) = &args.cohort_ca_root {
+        let root = parse_ca_root(&read(path)?).map_err(|error| RunCoordError::CohortRoot {
+            path: path.clone(),
+            reason: error.to_string(),
+        })?;
+        return Ok(CohortTrust::PinnedRoot(root));
+    }
+    if args.allow_self_signed_cohort || is_loopback_host(&args.addr) {
+        return Ok(CohortTrust::DevSelfSigned);
+    }
+    Err(RunCoordError::CohortTrustUnchosen {
+        addr: args.addr.clone(),
+    })
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
 }
 
 fn parse_program_hash(value: &str) -> Result<[u8; 32], String> {
@@ -378,6 +423,7 @@ fn request_from_args(
 }
 
 async fn run(args: Args) -> Result<(), RunCoordError> {
+    let client_identity = client_identity_mode(&args)?;
     let (node_roster, server_spki, request) = request_from_args(&args, UnixSeconds::now())?;
     let server_cert_der = read(&args.server_cert)?;
     let server_key_der = read(&args.server_key)?;
@@ -410,7 +456,7 @@ async fn run(args: Args) -> Result<(), RunCoordError> {
             "Listening on {}:{} (one-off execution {execution_id})",
             args.addr, args.port
         );
-        OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord_one_off(
+        OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord_one_off_with_client_identity(
             state,
             &args.addr,
             args.port,
@@ -421,19 +467,22 @@ async fn run(args: Args) -> Result<(), RunCoordError> {
                 grace: std::time::Duration::from_secs(args.one_off_shutdown_grace_secs),
             },
             limits,
+            client_identity,
         )
         .await?;
         println!("Execution {execution_id} drained, exiting");
     } else {
-        let _coordinator = OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord(
-            state,
-            &args.addr,
-            args.port,
-            server_cert_der,
-            server_key_der,
-            limits,
-        )
-        .await?;
+        let _coordinator =
+            OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord_with_client_identity(
+                state,
+                &args.addr,
+                args.port,
+                server_cert_der,
+                server_key_der,
+                limits,
+                client_identity,
+            )
+            .await?;
         println!("Listening on {}:{}", args.addr, args.port);
         std::future::pending::<()>().await;
     }
@@ -526,6 +575,62 @@ mod tests {
 
     fn parse(arguments: Vec<String>) -> Result<Args, clap::Error> {
         Args::try_parse_from(arguments)
+    }
+
+    #[test]
+    fn cohort_trust_flags_require_a_choice_off_loopback() {
+        let fixture = Fixture::new("cohort-trust");
+        let parse_with = |extra: &[&str]| {
+            let mut arguments = fixture.base_args();
+            arguments.extend(["--hash".to_string(), "00".repeat(32)]);
+            arguments.extend(extra.iter().map(|argument| argument.to_string()));
+            parse(arguments).unwrap()
+        };
+
+        // Loopback (the default --addr) implies DevSelfSigned.
+        assert!(matches!(
+            client_identity_mode(&parse_with(&[])),
+            Ok(CohortTrust::DevSelfSigned)
+        ));
+        // A non-loopback bind must choose explicitly.
+        assert!(matches!(
+            client_identity_mode(&parse_with(&["--addr", "0.0.0.0"])),
+            Err(RunCoordError::CohortTrustUnchosen { .. })
+        ));
+        assert!(matches!(
+            client_identity_mode(&parse_with(&[
+                "--addr",
+                "0.0.0.0",
+                "--allow-self-signed-cohort"
+            ])),
+            Ok(CohortTrust::DevSelfSigned)
+        ));
+
+        let root = fixture.path("cohort-root.der");
+        fs::write(&root, [0x30, 0x00]).unwrap();
+        assert!(matches!(
+            client_identity_mode(&parse_with(&[
+                "--addr",
+                "0.0.0.0",
+                "--cohort-ca-root",
+                &root
+            ])),
+            Ok(CohortTrust::PinnedRoot(_))
+        ));
+        assert!(matches!(
+            client_identity_mode(&parse_with(&["--cohort-ca-root", "/nonexistent/root.pem"])),
+            Err(RunCoordError::Unreadable { .. })
+        ));
+
+        // The two flags are mutually exclusive.
+        let mut both = fixture.base_args();
+        both.extend(["--hash".to_string(), "00".repeat(32)]);
+        both.extend([
+            "--cohort-ca-root".to_string(),
+            root,
+            "--allow-self-signed-cohort".to_string(),
+        ]);
+        assert!(parse(both).is_err());
     }
 
     #[test]

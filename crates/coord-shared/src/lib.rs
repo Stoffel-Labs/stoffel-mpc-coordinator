@@ -631,6 +631,9 @@ pub enum CoordinatorError {
     /// is the wrong server, not a missing one.
     #[error("the server at {address} presented a key its pin does not admit")]
     ServerPinMismatch { address: String },
+    /// The server's certificate does not chain to the pinned cohort CA root (`CohortTrust`).
+    #[error("Server did not authenticate as the pinned cohort identity: {0}")]
+    ServerIdentityError(String),
     /// A listener was asked to serve state built for another certificate's key.
     #[error("the listener certificate's key is not the key the coordinator state was built for")]
     ServerCertificateMismatch,
