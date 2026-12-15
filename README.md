@@ -94,12 +94,15 @@ A coordinator can additionally serve browser clients over ordinary server-authen
 cargo run --bin run-coord -- ... \
   --browser-addr 0.0.0.0 --browser-port 31416 \
   --browser-tls-cert-chain fullchain.pem --browser-tls-key privkey.pem \
-  --webauthn-rp-id vote.example.com
+  --webauthn-rp-id vote.example.com \
+  --browser-audience coordinator.example.com:31416
 ```
 
 The browser certificate chain should be CA-issued: browsers reject a self-signed certificate on a
 WebSocket handshake without offering a prompt. `--webauthn-rp-id` is the site's hostname exactly
 as shown in the browser's URL bar, and the nodes' browser listeners must use the same.
+`--browser-audience` is the `host[:port]` browsers dial to reach this listener, as
+`new URL(url).host` gives it; each node's listener has its own, and no two servers may share one.
 `--client-cert-dir` and `--client-credential-id-dir` (`{client_name}.crt` raw public keys and
 `{client_name}.id` WebAuthn credential IDs) let a passkey bind look its credential up directly
 instead of scanning the execution's pre-registered identities.
@@ -184,7 +187,11 @@ Key behaviors:
 separate, server-authenticated TLS listener (`OffChainCoordinatorServer::start_coord_with_browser_tls`,
 `NodeRPCServer::start_with_browser_tls`). Because a browser cannot present a TLS client
 certificate, each request is signed with a P-256 session key and carries a timestamp and a random
-nonce for replay protection. A session is bound once per execution, on the coordinator and on each
+nonce for replay protection. The signature also covers
+`SHA-256(audience)`, between the body hash and the session token, where `audience` is the
+`host[:port]` of the server the request is for. A server refuses a request signed for another one,
+so a malicious node cannot relay a browser's requests to collect its mask shares. The browser must
+take the audience from the URL it was configured with, never from a server's answer. A session is bound once per execution, on the coordinator and on each
 node:
 
 - In a pre-registered execution, a WebAuthn assertion by the client's passkey over the session's

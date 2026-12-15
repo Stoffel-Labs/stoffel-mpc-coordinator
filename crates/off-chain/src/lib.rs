@@ -774,7 +774,7 @@ pub mod node_rpc {
             let methods = crate::browser_rpc::node_browser_methods(
                 server.rpc_server.clone(),
                 server.browser_sessions.clone(),
-                &browser.webauthn_rp_id,
+                &browser,
             );
             match crate::browser_rpc::start_browser_listener(&browser, methods).await {
                 Ok(handle) => {

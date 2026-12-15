@@ -143,7 +143,8 @@ struct Args {
         long,
         requires = "browser_tls_cert_chain",
         requires = "browser_tls_key",
-        requires = "webauthn_rp_id"
+        requires = "webauthn_rp_id",
+        requires = "browser_audience"
     )]
     browser_addr: Option<String>,
 
@@ -165,6 +166,12 @@ struct Args {
     /// `vote.example.com`), not a bind address. The nodes' browser listeners must use the same.
     #[arg(long, requires = "browser_addr")]
     webauthn_rp_id: Option<String>,
+
+    /// The host[:port] browsers dial to reach this listener, exactly as `new URL(url).host` gives
+    /// it (e.g. `coordinator.example.com:31416`; no port for 443). Browsers sign it into every
+    /// request, so that no other server can reuse the request. It must differ from every node's.
+    #[arg(long, requires = "browser_addr")]
+    browser_audience: Option<String>,
 
     /// Directory of registered clients' raw public-key files (`{client_name}.crt`). With
     /// --client-credential-id-dir, lets a passkey bind look its credential up directly instead
@@ -194,6 +201,7 @@ fn browser_listener(
         cert_chain_pem: read(&required(&args.browser_tls_cert_chain))?,
         key_pem: read(&required(&args.browser_tls_key))?,
         webauthn_rp_id: required(&args.webauthn_rp_id),
+        audience: required(&args.browser_audience),
         client_credential_id_dirs: args
             .client_cert_dir
             .as_ref()
@@ -736,13 +744,20 @@ mod tests {
             &key,
             "--webauthn-rp-id",
             "vote.example.com",
+            "--browser-audience",
+            "coordinator.example.com:31416",
         ];
+        assert!(
+            with(&complete[..complete.len() - 2]).is_err(),
+            "a listener without an audience would accept relayed requests"
+        );
         let listener = browser_listener(&with(&complete).unwrap(), RpcServerLimits::default())
             .unwrap()
             .unwrap();
         assert_eq!(listener.port, 31416);
         assert_eq!(listener.cert_chain_pem, b"chain");
         assert_eq!(listener.webauthn_rp_id, "vote.example.com");
+        assert_eq!(listener.audience, "coordinator.example.com:31416");
         assert!(listener.client_credential_id_dirs.is_none());
 
         let mut half_catalog = complete.to_vec();

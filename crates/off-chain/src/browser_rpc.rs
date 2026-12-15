@@ -7,11 +7,17 @@
 //! there is no way for page script to present a TLS client certificate. So instead, every
 //! method here takes a `SignedBrowserRequest` and authenticates it individually, at the
 //! application layer: the browser signs `method || execution_id || created || nonce ||
-//! sha256(body) || session_token` with a P-256 session key it fully controls (see the
+//! sha256(body) || sha256(audience) || session_token` with a P-256 session key it fully controls (see the
 //! `stoffel-wasm-client` crate), and `authenticate` verifies that signature and rejects a
 //! request whose `created` timestamp has aged out of a short freshness window, or whose
 //! `nonce` (16 CSPRNG-random bytes, fresh per request) has already been seen within that same
 //! window - the pattern RFC 9421 (HTTP Message Signatures) itself defines for this.
+//!
+//! `audience` names the server the request is for: the host and port of the URL the browser
+//! dialed (`BrowserListener::audience`). Without it a malicious node could relay a browser's bind
+//! to another node, pass that node's token off as its own, and forward the requests the browser
+//! then signs, to collect the client's mask shares. The browser must take the audience from its
+//! own configuration, never from a server's answer.
 //!
 //! A session is bound once per execution, on the coordinator and on every node separately:
 //!
@@ -81,6 +87,11 @@ pub struct BrowserListener {
     /// The WebAuthn relying party ID, the site's own hostname (`vote.example.com`). The expected
     /// origin is `https://{webauthn_rp_id}`.
     pub webauthn_rp_id: String,
+    /// This server's own name in signed requests: the authority browsers dial, exactly as
+    /// JavaScript's `new URL(url).host` gives it (lowercase, with the port unless it is 443),
+    /// e.g. `party0.example.com:31416`. Every server of a deployment must have a different one,
+    /// since a request signed for one server is valid at any other with the same audience.
+    pub audience: String,
     /// Coordinator only: `(client_cert_dir, client_credential_id_dir)`, see
     /// `load_credential_id_index`. `None` binds every passkey by scanning the execution's
     /// pre-registered identities.
@@ -92,6 +103,7 @@ pub(crate) async fn start_browser_listener(
     browser: &BrowserListener,
     methods: Methods,
 ) -> Result<RPCServerHandle, CoordinatorError> {
+    check_audience(&browser.audience).map_err(CoordinatorError::BindError)?;
     stoffel_mpc_coordinator_shared::rpc::start_coord_browser_tls(
         &browser.addr,
         browser.port,
@@ -101,6 +113,28 @@ pub(crate) async fn start_browser_listener(
         browser.limits,
     )
     .await
+}
+
+/// Refuses an audience no browser would sign, which would otherwise only show up as every
+/// request failing its signature check.
+fn check_audience(audience: &str) -> Result<(), String> {
+    let canonical = url::Url::parse(&format!("wss://{audience}/"))
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        });
+    if canonical.as_deref() == Some(audience) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid browser audience {audience:?}: expected the host[:port] browsers dial, as \
+         `new URL(url).host` gives it{}",
+        canonical.map_or_else(String::new, |canonical| format!(" ({canonical:?})"))
+    ))
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -580,6 +614,8 @@ struct CoordinatorBrowserState {
     rp_id_hash: [u8; 32],
     /// Checked against `clientDataJSON.origin` on every WebAuthn bind.
     origin: String,
+    /// `BrowserListener::audience`: every signed request must name it.
+    audience: String,
     /// Global credential-ID -> registered-public-key catalog, loaded once at startup (see
     /// `load_credential_id_index`). A hit is still checked against the execution's own
     /// identities before it counts.
@@ -593,6 +629,7 @@ struct NodeBrowserState {
     sign_counts: Mutex<SignCounts>,
     rp_id_hash: [u8; 32],
     origin: String,
+    audience: String,
 }
 
 /// Builds the coordinator-side browser methods (`browser_execution_status`, `browser_round`,
@@ -629,6 +666,7 @@ pub(crate) fn coordinator_browser_methods(
         sign_counts: Mutex::new(SignCounts::default()),
         rp_id_hash: Sha256::digest(browser.webauthn_rp_id.as_bytes()).into(),
         origin: format!("https://{}", browser.webauthn_rp_id),
+        audience: browser.audience.clone(),
         credential_id_index,
     });
     let mut module = RpcModule::new(state);
@@ -641,6 +679,7 @@ pub(crate) fn coordinator_browser_methods(
                 let (identity, _) = authenticate(
                     "browser_execution_status",
                     &call,
+                    &state.audience,
                     &state.nonces,
                     &state.sessions,
                 )
@@ -682,6 +721,7 @@ pub(crate) fn coordinator_browser_methods(
                 let (identity, _) = authenticate(
                     "browser_reserve_mask_indices",
                     &call,
+                    &state.audience,
                     &state.nonces,
                     &state.sessions,
                 )
@@ -705,6 +745,7 @@ pub(crate) fn coordinator_browser_methods(
                 let (identity, session_key) = authenticate(
                     "browser_submit_masked_inputs",
                     &call,
+                    &state.audience,
                     &state.nonces,
                     &state.sessions,
                 )
@@ -737,6 +778,7 @@ pub(crate) fn coordinator_browser_methods(
                 let (identity, _) = authenticate(
                     "browser_output_shares",
                     &call,
+                    &state.audience,
                     &state.nonces,
                     &state.sessions,
                 )
@@ -926,19 +968,21 @@ pub(crate) fn coordinator_browser_methods(
 /// `browser_bind_webauthn_identity`, `browser_bind_open_identity`), bound to the same shared node
 /// state the native mTLS transport uses. Every session they bind goes into `sessions`, which the
 /// node's own coordinator client checks browser submissions and seals browser outputs against.
-/// `rp_id` must be the value the coordinator's browser listener uses.
+/// `browser.webauthn_rp_id` must be the value the coordinator's browser listener uses, and
+/// `browser.audience` this node's own.
 pub(crate) fn node_browser_methods(
     node: Arc<tokio::sync::Mutex<NodeRPCServerInternal>>,
     sessions: BrowserSessions,
-    rp_id: &str,
+    browser: &BrowserListener,
 ) -> Methods {
     let state = Arc::new(NodeBrowserState {
         node,
         nonces: Mutex::new(NonceBook::default()),
         sessions,
         sign_counts: Mutex::new(SignCounts::default()),
-        rp_id_hash: Sha256::digest(rp_id.as_bytes()).into(),
-        origin: format!("https://{rp_id}"),
+        rp_id_hash: Sha256::digest(browser.webauthn_rp_id.as_bytes()).into(),
+        origin: format!("https://{}", browser.webauthn_rp_id),
+        audience: browser.audience.clone(),
     });
     let mut module = RpcModule::new(state);
 
@@ -950,6 +994,7 @@ pub(crate) fn node_browser_methods(
                 let (identity, _) = authenticate(
                     "browser_assigned_mask_shares",
                     &call,
+                    &state.audience,
                     &state.nonces,
                     &state.sessions,
                 )
@@ -1178,13 +1223,14 @@ fn browser_output_shares(
 /// signing key that made it.
 ///
 /// `session_token` names one session of one execution; the request must be for that execution
-/// and signed by that session's key. A fabricated or unknown token is rejected before
+/// and signed by that session's key, naming this server as its `audience`. A fabricated or unknown token is rejected before
 /// `NonceBook::accept` is reached, so nothing here allocates nonce-tracking state for an
 /// identity no bind accepted. The signed message covers `session_token` itself, so a captured
 /// `{session_token, signature}` pair can't be replayed against a different request.
 async fn authenticate(
     method: &str,
     call: &BrowserCall,
+    audience: &str,
     nonces: &Mutex<NonceBook>,
     sessions: &BrowserSessions,
 ) -> RpcResult<(ClientIdentity, Vec<u8>)> {
@@ -1204,6 +1250,7 @@ async fn authenticate(
         call.request.created,
         &nonce,
         &call.request.body,
+        audience,
         &call.request.session_token,
     );
     key.verify(&message, &signature)
@@ -1248,14 +1295,19 @@ fn authentication_message(
     created: u64,
     nonce: &[u8; 16],
     body: &[u8],
+    audience: &str,
     session_token: &str,
 ) -> Vec<u8> {
     let body_hash = Sha256::digest(body);
+    // Hashed to a fixed length: the token is whatever text a server handed the browser, so a
+    // variable-length audience beside it would let that server shift the boundary between them.
+    let audience_hash = Sha256::digest(audience.as_bytes());
     let mut message = Vec::with_capacity(
         AUTH_DOMAIN.len()
             + method.len()
             + execution_id.as_bytes().len()
             + body_hash.len()
+            + audience_hash.len()
             + session_token.len()
             + 20,
     );
@@ -1267,6 +1319,7 @@ fn authentication_message(
     message.extend_from_slice(&created.to_le_bytes());
     message.extend_from_slice(nonce);
     message.extend_from_slice(&body_hash);
+    message.extend_from_slice(&audience_hash);
     message.extend_from_slice(session_token.as_bytes());
     message
 }
@@ -1428,6 +1481,7 @@ mod tests {
     }
 
     const TEST_RP_ID: &str = "vote.example.com";
+    const TEST_AUDIENCE: &str = "party1.example.com:31416";
     const TEST_ORIGIN: &str = "https://vote.example.com";
 
     fn test_rp_id_hash() -> [u8; 32] {
@@ -1512,6 +1566,7 @@ mod tests {
             TEST_CREATED,
             &test_nonce(1),
             b"body",
+            TEST_AUDIENCE,
             "tok-a",
         );
         // Changing any one of created/nonce/session_token must change the
@@ -1525,6 +1580,7 @@ mod tests {
                 TEST_CREATED + 1,
                 &test_nonce(1),
                 b"body",
+                TEST_AUDIENCE,
                 "tok-a",
             )
         );
@@ -1536,6 +1592,7 @@ mod tests {
                 TEST_CREATED,
                 &test_nonce(2),
                 b"body",
+                TEST_AUDIENCE,
                 "tok-a",
             )
         );
@@ -1547,6 +1604,7 @@ mod tests {
                 TEST_CREATED,
                 &test_nonce(1),
                 b"body",
+                TEST_AUDIENCE,
                 "tok-b",
             )
         );
@@ -1556,10 +1614,16 @@ mod tests {
             TEST_CREATED,
             &test_nonce(1),
             b"body",
+            TEST_AUDIENCE,
             "tok-a",
         );
         assert_eq!(base, base_again);
         assert!(base.ends_with(b"tok-a"));
+        // The layout a browser client builds: ... || sha256(body) || sha256(audience) || token.
+        let mut tail = Sha256::digest(b"body").to_vec();
+        tail.extend_from_slice(&Sha256::digest(TEST_AUDIENCE.as_bytes()));
+        tail.extend_from_slice(b"tok-a");
+        assert!(base.ends_with(&tail));
     }
 
     #[test]
@@ -1954,8 +2018,27 @@ mod tests {
         }
     }
 
-    /// A `BrowserCall` for `method`, signed by `key` the way the browser client signs it.
+    /// A `BrowserCall` for `method` to the server `TEST_AUDIENCE`, signed by `key` the way the
+    /// browser client signs it.
     fn signed_call(
+        method: &str,
+        execution_id: ExecutionId,
+        key: &SigningKey,
+        session_token: &str,
+        body: &serde_json::Value,
+    ) -> serde_json::Value {
+        signed_call_to(
+            TEST_AUDIENCE,
+            method,
+            execution_id,
+            key,
+            session_token,
+            body,
+        )
+    }
+
+    fn signed_call_to(
+        audience: &str,
         method: &str,
         execution_id: ExecutionId,
         key: &SigningKey,
@@ -1966,8 +2049,15 @@ mod tests {
         let created = current_unix_time();
         let mut nonce = [0u8; 16];
         rand::rng().fill_bytes(&mut nonce);
-        let message =
-            authentication_message(method, execution_id, created, &nonce, &body, session_token);
+        let message = authentication_message(
+            method,
+            execution_id,
+            created,
+            &nonce,
+            &body,
+            audience,
+            session_token,
+        );
         let signature: Signature = key.sign(&message);
         serde_json::json!({
             "execution_id": execution_id,
@@ -2001,13 +2091,14 @@ mod tests {
         ))
         .unwrap();
         let nonces = Mutex::new(NonceBook::default());
-        let (identity, session_key) = authenticate("browser_round", &call, &nonces, &sessions)
-            .await
-            .expect("valid session-bound request");
+        let (identity, session_key) =
+            authenticate("browser_round", &call, TEST_AUDIENCE, &nonces, &sessions)
+                .await
+                .expect("valid session-bound request");
         assert_eq!(identity, vec![42]);
         assert_eq!(session_key, uncompressed_public_key(&key));
         assert!(
-            authenticate("browser_round", &call, &nonces, &sessions)
+            authenticate("browser_round", &call, TEST_AUDIENCE, &nonces, &sessions)
                 .await
                 .is_err(),
             "the same request again is a replay"
@@ -2050,7 +2141,7 @@ mod tests {
         ] {
             let call: BrowserCall = serde_json::from_value(call).unwrap();
             assert!(
-                authenticate("browser_round", &call, &nonces, &sessions)
+                authenticate("browser_round", &call, TEST_AUDIENCE, &nonces, &sessions)
                     .await
                     .is_err(),
                 "{label} must be refused"
@@ -2066,11 +2157,15 @@ mod tests {
         ))
         .unwrap();
         short_nonce.request.nonce = vec![1, 2, 3];
-        assert!(
-            authenticate("browser_round", &short_nonce, &nonces, &sessions)
-                .await
-                .is_err()
-        );
+        assert!(authenticate(
+            "browser_round",
+            &short_nonce,
+            TEST_AUDIENCE,
+            &nonces,
+            &sessions
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -2192,6 +2287,7 @@ mod tests {
             cert_chain_pem: Vec::new(),
             key_pem: Vec::new(),
             webauthn_rp_id: TEST_RP_ID.to_string(),
+            audience: TEST_AUDIENCE.to_string(),
             client_credential_id_dirs: None,
             limits: RpcServerLimits::default(),
         }
@@ -2590,7 +2686,7 @@ mod tests {
     async fn node_binds_record_execution_scoped_sessions_the_node_verifies_itself() {
         let node = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
         let sessions = BrowserSessions::default();
-        let methods = node_browser_methods(node.clone(), sessions.clone(), TEST_RP_ID);
+        let methods = node_browser_methods(node.clone(), sessions.clone(), &browser_listener());
         let voter = test_signing_key();
         let passkey = SigningKey::from_bytes(&[23u8; 32].into()).unwrap();
         let passkey_identity = uncompressed_public_key(&passkey);
@@ -2649,5 +2745,79 @@ mod tests {
                 .is_bound(execution_id(), &open_identity, &open_identity)
                 .await
         );
+    }
+
+    /// STO-977: a malicious node relays the browser's bind to an honest node, returns the honest
+    /// node's token as its own, and forwards the mask request the browser then signs.
+    #[tokio::test]
+    async fn a_node_refuses_a_request_relayed_by_the_node_it_was_signed_for() {
+        let voter = test_signing_key();
+        let identity = uncompressed_public_key(&voter);
+        let node = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
+        node.lock()
+            .await
+            .register_execution(execution_id())
+            .unwrap();
+        let honest = node_browser_methods(
+            node.clone(),
+            BrowserSessions::default(),
+            &browser_listener(),
+        );
+
+        let relayed_bind = call(
+            &honest,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh", None),
+        )
+        .await
+        .expect("a bind names no server, so relaying it succeeds");
+        assert_eq!(relayed_bind["client_identity"], serde_json::json!(identity));
+        let honest_token = relayed_bind["session_token"].as_str().unwrap();
+        let ask = |audience: &str| {
+            signed_call_to(
+                audience,
+                "browser_assigned_mask_shares",
+                execution_id(),
+                &voter,
+                honest_token,
+                &serde_json::json!({"start": 0, "count": 1}),
+            )
+        };
+
+        let error = call(
+            &honest,
+            "browser_assigned_mask_shares",
+            ask("malicious.example.com:31416"),
+        )
+        .await
+        .expect_err("the browser signed this request for another node");
+        assert!(error.to_string().contains("signature"), "{error}");
+
+        // The same request addressed to this node is served, so only the audience decided.
+        call(&honest, "browser_assigned_mask_shares", ask(TEST_AUDIENCE))
+            .await
+            .expect("a request for this node");
+    }
+
+    #[test]
+    fn an_audience_is_exactly_what_a_browser_url_gives() {
+        for audience in [
+            "party0.example.com",
+            "party0.example.com:31416",
+            "127.0.0.1:31416",
+            "[::1]:31416",
+        ] {
+            check_audience(audience).unwrap();
+        }
+        for audience in [
+            "",
+            "Party0.example.com",
+            "party0.example.com:443",
+            "wss://party0.example.com",
+            "party0.example.com/path",
+            "user@party0.example.com",
+        ] {
+            assert!(check_audience(audience).is_err(), "{audience:?}");
+        }
     }
 }

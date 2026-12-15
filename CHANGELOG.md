@@ -93,6 +93,11 @@ offered. Upgrade coordinators, nodes and clients together.
   bound (`client_admission`), a browser submits its whole range signed by its session key over
   `masked_inputs_signing_bytes`, and `browser_output_shares` returns sealed per-node items. The
   browser client library and `stoffel-wasm-client` must match.
+- **Browser request audience.** A browser's signed requests name the server they are for:
+  `SHA-256(audience)` is signed between the body hash and the session token. `BrowserListener`
+  requires `audience` and `run-coord` requires `--browser-audience` with `--browser-addr`. Before,
+  a malicious node could relay a browser's bind and requests to honest nodes and collect the
+  client's mask shares (STO-977).
 - **Rounds and events.** `Round` gains the terminal `Aborted`; `Event` gains
   `ExecutionAborted`, and `Event::MaskedInputEvent` carries one `MaskedInputSubmission`.
 - **Shutdown and retention.** `request_shutdown` is deleted; a one-off coordinator drains once
