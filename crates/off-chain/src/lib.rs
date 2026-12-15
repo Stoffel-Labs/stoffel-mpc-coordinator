@@ -512,8 +512,11 @@ pub mod node_rpc {
             }
 
             let expected_indices = (start..end).collect::<Vec<_>>();
-            let mut shares_by_index: HashMap<u64, Vec<PositionedShare<S>>> = HashMap::new();
-            let mut secrets: HashMap<u64, S::ValueType> = HashMap::new();
+            // `shares_by_offset[k]` holds the shares for `start + k`, one per answering leg.
+            let mut shares_by_offset: Vec<Vec<PositionedShare<S>>> =
+                vec![Vec::new(); expected_indices.len()];
+            let mut secrets: Vec<Option<S::ValueType>> = vec![None; expected_indices.len()];
+            let mut answered_legs = 0;
 
             while let Some(joined) = share_futures.join_next().await {
                 let Ok((position, Some(Ok(assigned_shares)))) = joined else {
@@ -523,32 +526,47 @@ pub mod node_rpc {
                 let Some(shares) = leg_shares::<F, S>(&assigned_shares, &expected_indices) else {
                     continue;
                 };
-                for (reserved_index, share) in expected_indices.iter().zip(shares) {
-                    if secrets.contains_key(reserved_index) {
-                        continue;
-                    }
-                    let positioned = shares_by_index.entry(*reserved_index).or_default();
-                    positioned.push(PositionedShare { position, share });
-                    if let Reconstruction::Secret(secret) =
-                        S::reconstruct(positioned, self.n, self.t)
-                    {
-                        secrets.insert(*reserved_index, secret);
+                for (entry, share) in shares_by_offset.iter_mut().zip(shares) {
+                    entry.push(PositionedShare { position, share });
+                }
+                answered_legs += 1;
+                // No index reconstructs from fewer legs, so do not try before then.
+                if answered_legs < S::min_shares(self.t) {
+                    continue;
+                }
+
+                // Every leg answers for the whole range, so every pending index has its shares
+                // from the same positions and the backend can decode them as one batch.
+                let pending = (0..expected_indices.len())
+                    .filter(|offset| secrets[*offset].is_none())
+                    .collect::<Vec<_>>();
+                let outcomes = if pending.len() == expected_indices.len() {
+                    S::reconstruct_batch(&shares_by_offset, self.n, self.t)
+                } else {
+                    let batch = pending
+                        .iter()
+                        .map(|offset| shares_by_offset[*offset].clone())
+                        .collect::<Vec<_>>();
+                    S::reconstruct_batch(&batch, self.n, self.t)
+                };
+                for (offset, outcome) in pending.into_iter().zip(outcomes) {
+                    if let Reconstruction::Secret(secret) = outcome {
+                        secrets[offset] = Some(secret);
                     }
                 }
 
-                if secrets.len() == expected_indices.len() {
+                if secrets.iter().all(Option::is_some) {
                     break;
                 }
             }
 
             expected_indices
                 .iter()
-                .map(|reserved_index| {
-                    secrets.remove(reserved_index).ok_or(
-                        CoordinatorError::MaskReconstructionFailed {
-                            index: *reserved_index,
-                        },
-                    )
+                .zip(secrets)
+                .map(|(reserved_index, secret)| {
+                    secret.ok_or(CoordinatorError::MaskReconstructionFailed {
+                        index: *reserved_index,
+                    })
                 })
                 .collect()
         }

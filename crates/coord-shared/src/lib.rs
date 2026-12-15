@@ -237,6 +237,20 @@ pub trait ShareBound<F: FftField>:
         n: usize,
         t: usize,
     ) -> Reconstruction<Self::ValueType>;
+
+    /// `reconstruct` for many secrets at once, one entry per secret, in order. The default
+    /// reconstructs each entry on its own; a backend may amortize setup across entries whose
+    /// shares come from the same positions, as a node leg's mask answer covers a whole range.
+    fn reconstruct_batch(
+        shares_by_index: &[Vec<PositionedShare<Self>>],
+        n: usize,
+        t: usize,
+    ) -> Vec<Reconstruction<Self::ValueType>> {
+        shares_by_index
+            .iter()
+            .map(|shares| Self::reconstruct(shares, n, t))
+            .collect()
+    }
 }
 
 /// The shares of `shares` that sit at their position's id with degree `t`, each paired with
@@ -306,6 +320,73 @@ impl<F: FftField> ShareBound<F> for RobustShare<F> {
         match Self::recover_secret(&remaining, n, t) {
             Ok((_, secret)) => Reconstruction::Secret(secret),
             Err(_) => Reconstruction::Pending,
+        }
+    }
+
+    /// One batched robust decode when every entry has its position-bound shares from the same
+    /// positions, which saves redoing the interpolation setup per entry; otherwise, or if the
+    /// batched decode fails, `reconstruct` per entry.
+    fn reconstruct_batch(
+        shares_by_index: &[Vec<PositionedShare<Self>>],
+        n: usize,
+        t: usize,
+    ) -> Vec<Reconstruction<Self::ValueType>> {
+        let per_entry = || {
+            shares_by_index
+                .iter()
+                .map(|shares| Self::reconstruct(shares, n, t))
+                .collect()
+        };
+        let bound = shares_by_index
+            .iter()
+            .map(|shares| {
+                let mut entry = position_bound_shares::<F, Self>(shares, t)
+                    .map(|(position, share)| (position, share.share[0]))
+                    .collect::<Vec<_>>();
+                entry.sort_unstable_by_key(|(position, _)| *position);
+                entry
+            })
+            .collect::<Vec<_>>();
+        let Some(first) = bound.first() else {
+            return Vec::new();
+        };
+        let positions = first
+            .iter()
+            .map(|(position, _)| *position)
+            .collect::<Vec<_>>();
+        if positions.len() < Self::min_shares(t)
+            || positions.windows(2).any(|pair| pair[0] == pair[1])
+            || bound.iter().any(|entry| {
+                entry.len() != positions.len()
+                    || entry.iter().zip(&positions).any(|((p, _), q)| p != q)
+            })
+        {
+            return per_entry();
+        }
+        let evals_by_position = positions
+            .iter()
+            .enumerate()
+            .map(|(column, position)| {
+                (
+                    Self::share_id_of_position(*position),
+                    bound
+                        .iter()
+                        .map(|entry| entry[column].1)
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect::<Vec<_>>();
+        match stoffelmpc_mpc::honeybadger::robust_interpolate::robust_interpolate::batch_recover_secret(
+            &evals_by_position,
+            n,
+            t,
+            t,
+        ) {
+            Ok(coeffs_by_index) if coeffs_by_index.len() == shares_by_index.len() => coeffs_by_index
+                .into_iter()
+                .map(|coeffs| Reconstruction::Secret(coeffs[0]))
+                .collect(),
+            _ => per_entry(),
         }
     }
 }
@@ -846,5 +927,85 @@ mod share_bound_tests {
             Reconstruction::Pending,
             "the forged vector has one presenter, the honest vector one: nothing is conclusive"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconstruct_batch_tests {
+    use super::*;
+    use ark_bls12_381::Fr;
+    use ark_std::{test_rng, UniformRand};
+
+    fn batch(
+        secrets: &[Fr],
+        n: usize,
+        t: usize,
+        positions: &[usize],
+    ) -> Vec<Vec<PositionedShare<RobustShare<Fr>>>> {
+        let mut rng = test_rng();
+        secrets
+            .iter()
+            .map(|&secret| {
+                let shares = RobustShare::compute_shares(secret, n, t, None, &mut rng).unwrap();
+                positions
+                    .iter()
+                    .map(|&position| PositionedShare {
+                        position,
+                        share: shares[position].clone(),
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batched_matches_per_entry_reconstruction() {
+        let (n, t) = (5, 1);
+        let mut rng = test_rng();
+        let secrets: Vec<Fr> = (0..10).map(|_| Fr::rand(&mut rng)).collect();
+        let shares = batch(&secrets, n, t, &[0, 2, 4]);
+        let batched = RobustShare::reconstruct_batch(&shares, n, t);
+        let per_entry: Vec<_> = shares
+            .iter()
+            .map(|entry| RobustShare::reconstruct(entry, n, t))
+            .collect();
+        assert_eq!(batched, per_entry);
+        assert_eq!(
+            batched,
+            secrets
+                .iter()
+                .map(|s| Reconstruction::Secret(*s))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn batched_ignores_shares_at_the_wrong_position_and_corrects_a_bad_value() {
+        let (n, t) = (4, 1);
+        let mut rng = test_rng();
+        let secrets: Vec<Fr> = (0..6).map(|_| Fr::rand(&mut rng)).collect();
+        let mut shares = batch(&secrets, n, t, &[0, 1, 2, 3]);
+        // A node claiming another position's id contributes nothing.
+        shares[2][3].share.id = 1;
+        // A wrong value is corrected by the robust decode.
+        shares[4][1].share.share[0] += Fr::from(1u64);
+        assert_eq!(
+            RobustShare::reconstruct_batch(&shares, n, t),
+            secrets
+                .iter()
+                .map(|s| Reconstruction::Secret(*s))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn batched_is_pending_below_the_threshold_and_empty_for_no_entries() {
+        let (n, t) = (4, 1);
+        let shares = batch(&[Fr::from(3u64)], n, t, &[0, 1]);
+        assert_eq!(
+            RobustShare::reconstruct_batch(&shares, n, t),
+            vec![Reconstruction::Pending]
+        );
+        assert!(RobustShare::<Fr>::reconstruct_batch(&[], n, t).is_empty());
     }
 }
