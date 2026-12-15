@@ -6,10 +6,12 @@ use hyper_util::service::TowerToHyperService;
 use jsonrpsee::server::middleware::rpc::{
     Batch, MethodResponse, Notification, RpcServiceBuilder, RpcServiceT,
 };
-use jsonrpsee::server::{RpcModule, Server, ServerConfig, ServerHandle};
+use jsonrpsee::server::{Methods, RpcModule, Server, ServerConfig, ServerHandle};
 use jsonrpsee::types::Request;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use std::collections::HashMap;
 use std::future::Future;
+use std::io::Cursor;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -608,6 +610,149 @@ pub async fn start_coord_with_client_identity<T: RPCServerConnection>(
                                 server_handle.stopped().await;
                             }
                         }
+                    });
+                }
+            }
+        }
+        connections.shutdown().await;
+    });
+
+    Ok(RPCServerHandle {
+        shutdown: Some(shutdown_tx),
+        task,
+    })
+}
+
+/// Builds a `rustls::ServerConfig` that authenticates only the server, not the client -- the
+/// TLS handshake a browser's `new WebSocket("wss://...")` performs. Unlike
+/// `self_signed_certs::server_tls_config` (mTLS, self-signed, client cert required), this reads
+/// an ordinary PEM certificate chain and private key -- typically CA-issued (e.g. Let's
+/// Encrypt/ACM), since browsers reject a self-signed cert on a raw WebSocket handshake with no
+/// prompt to accept it. Client identity for `start_coord_browser_tls`'s connections must instead
+/// be established at the application layer, per request; see `stoffel_mpc_coordinator_off_chain::browser_rpc`.
+pub fn browser_tls_config(
+    cert_chain_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<rustls::ServerConfig, CoordinatorError> {
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut Cursor::new(cert_chain_pem))
+            .collect::<Result<_, _>>()
+            .map_err(|e| {
+                CoordinatorError::TlsConfigError(format!("invalid certificate chain PEM: {e}"))
+            })?;
+    if certs.is_empty() {
+        return Err(CoordinatorError::TlsConfigError(
+            "certificate chain PEM contained no certificates".to_string(),
+        ));
+    }
+    let key: PrivateKeyDer<'static> = rustls_pemfile::private_key(&mut Cursor::new(key_pem))
+        .map_err(|e| CoordinatorError::TlsConfigError(format!("invalid private key PEM: {e}")))?
+        .ok_or_else(|| {
+            CoordinatorError::TlsConfigError("private key PEM contained no key".to_string())
+        })?;
+
+    rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| CoordinatorError::TlsConfigError(e.to_string()))
+}
+
+/// Starts a JSON-RPC server for browser clients over ordinary server-authenticated TLS, serving
+/// the same pre-built `methods` to every connection.
+///
+/// This deliberately does not derive a per-connection client identity from the TLS handshake
+/// the way `start_coord` does: a browser cannot present a TLS client certificate at all (there
+/// is no browser API for it), so `methods` is expected to authenticate each individual request
+/// itself instead of once per connection -- see `stoffel_mpc_coordinator_off_chain::browser_rpc`,
+/// which signs every request with a P-256 keypair the browser fully controls and verifies that
+/// signature inside each handler.
+///
+/// `limits`' pending-handshake bounds, handshake timeout, per-connection subscription and
+/// buffer limits apply as on [`start_coord`]. The per-identity pools and the idle timeout do
+/// not: there is no identity at the connection level, and a browser may legitimately sit idle
+/// between polls.
+pub async fn start_coord_browser_tls(
+    addr: &str,
+    port: u16,
+    cert_chain_pem: Vec<u8>,
+    key_pem: Vec<u8>,
+    methods: impl Into<Methods>,
+    limits: RpcServerLimits,
+) -> Result<RPCServerHandle, CoordinatorError> {
+    let methods = methods.into();
+    let full_addr = format!("{}:{}", addr, port);
+    let tls_config = browser_tls_config(&cert_chain_pem, &key_pem)?;
+    let tls_acceptor = TlsAcceptor::from(Arc::new(tls_config));
+    let listener = TcpListener::bind(&full_addr)
+        .await
+        .map_err(|e| CoordinatorError::BindError(e.to_string()))?;
+
+    let pending = PendingHandshakes::new(&limits);
+    let server_config = ServerConfig::builder()
+        .max_subscriptions_per_connection(limits.max_subscriptions_per_connection)
+        .set_message_buffer_capacity(limits.message_buffer_capacity)
+        .build();
+
+    let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+    let task = tokio::spawn(async move {
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                _ = &mut shutdown_rx => break,
+                Some(_) = connections.join_next(), if !connections.is_empty() => {},
+                accepted = listener.accept() => {
+                    let (tcp_stream, peer) = match accepted {
+                        Ok(value) => value,
+                        Err(error) => {
+                            tracing::warn!("Accept failed: {error}");
+                            continue;
+                        }
+                    };
+                    let Some(pending_permit) = pending.try_acquire(peer.ip()) else {
+                        tracing::warn!("Too many pending TLS handshakes, closing connection from {peer}");
+                        continue;
+                    };
+                    let tls_acceptor = tls_acceptor.clone();
+                    let methods = methods.clone();
+                    let server_config = server_config.clone();
+                    connections.spawn(async move {
+                        let handshake = tokio::time::timeout(
+                            limits.handshake_timeout,
+                            tls_acceptor.accept(tcp_stream),
+                        )
+                        .await;
+                        drop(pending_permit);
+                        let tls_stream = match handshake {
+                            Ok(Ok(stream)) => stream,
+                            Ok(Err(error)) => {
+                                tracing::warn!("TLS handshake with {peer} failed: {error}");
+                                return;
+                            }
+                            Err(_) => {
+                                tracing::warn!("TLS handshake with {peer} timed out");
+                                return;
+                            }
+                        };
+
+                        let (stop_handle, server_handle) = jsonrpsee::server::stop_channel();
+                        let rpc_service = Server::builder()
+                            .set_config(server_config)
+                            .to_service_builder()
+                            .build(methods, stop_handle);
+                        let result = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(
+                                TokioIo::new(tls_stream),
+                                TowerToHyperService::new(rpc_service),
+                            )
+                            .with_upgrades()
+                            .await;
+                        if let Err(error) = result {
+                            tracing::warn!("Connection error: {error}");
+                        }
+                        // Hyper finishes after upgrading the socket, while jsonrpsee continues
+                        // the WebSocket in its own task. Keep the stop handle owned by this task
+                        // until that upgraded task ends.
+                        server_handle.stopped().await;
                     });
                 }
             }

@@ -1,3 +1,4 @@
+pub mod browser_rpc;
 pub mod tests;
 
 use ark_ff::FftField;
@@ -388,6 +389,11 @@ pub struct MaskedInputSubmission {
     pub masked_inputs: Vec<WireBytes>,
     /// The client's signature over `masked_inputs_signing_bytes`.
     pub signature: Vec<u8>,
+    /// For a browser client, the session key that made `signature` in place of the client's
+    /// own key; `None` when the client's identity key made it. A node accepts a session key
+    /// only if it bound that key to `client` itself (`browser_rpc::BrowserSessions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_key: Option<Vec<u8>>,
 }
 
 /// `send_output_shares`' parameter: one node's sealed output shares for one client.
@@ -460,6 +466,10 @@ pub mod node_rpc {
         rpc_server: Arc<Mutex<NodeRPCServerInternal>>,
         addr: String,
         server_handle: RPCServerHandle,
+        /// The browser listener, when started with one (`start_with_browser_tls`).
+        browser_handle: Option<RPCServerHandle>,
+        /// The browser sessions this node bound itself. Empty without a browser listener.
+        browser_sessions: crate::browser_rpc::BrowserSessions,
     }
 
     /// An object used by an MPC client to connect to the RPC interfaces of many nodes.
@@ -742,7 +752,47 @@ pub mod node_rpc {
                 rpc_server: rpc_server_data,
                 addr: String::from(addr),
                 server_handle,
+                browser_handle: None,
+                browser_sessions: crate::browser_rpc::BrowserSessions::default(),
             })
+        }
+
+        /// [`Self::start_with_client_identity`] plus an ordinary server-authenticated TLS
+        /// listener for browser clients, sharing the same node state. See
+        /// `browser_rpc::node_browser_methods`.
+        pub async fn start_with_browser_tls(
+            addr: &str,
+            port: u16,
+            cert_der: Vec<u8>,
+            key_der: Vec<u8>,
+            client_identity: CohortTrust,
+            browser: crate::browser_rpc::BrowserListener,
+        ) -> Result<Self, CoordinatorError> {
+            let mut server =
+                Self::start_with_client_identity(addr, port, cert_der, key_der, client_identity)
+                    .await?;
+            let methods = crate::browser_rpc::node_browser_methods(
+                server.rpc_server.clone(),
+                server.browser_sessions.clone(),
+                &browser.webauthn_rp_id,
+            );
+            match crate::browser_rpc::start_browser_listener(&browser, methods).await {
+                Ok(handle) => {
+                    server.browser_handle = Some(handle);
+                    Ok(server)
+                }
+                Err(error) => {
+                    server.shutdown().await;
+                    Err(error)
+                }
+            }
+        }
+
+        /// The browser sessions this node bound. A node that serves browser clients hands this
+        /// to its `OffChainCoordinatorClient` (`with_browser_sessions`), which checks a browser
+        /// client's input signature and seals its outputs against them.
+        pub fn browser_sessions(&self) -> crate::browser_rpc::BrowserSessions {
+            self.browser_sessions.clone()
         }
 
         pub async fn start_for_execution(
@@ -783,6 +833,9 @@ pub mod node_rpc {
         }
 
         pub async fn shutdown(self) {
+            if let Some(browser_handle) = self.browser_handle {
+                browser_handle.shutdown().await;
+            }
             self.server_handle.shutdown().await;
         }
 
@@ -1039,7 +1092,7 @@ pub mod node_rpc {
     }
 
     /// State that must never be shared between two program invocations.
-    struct NodeRPCExecutionState {
+    pub(crate) struct NodeRPCExecutionState {
         /// Maps reserved indices to the clients that have reserved them.
         index_to_client: HashMap<u64, ClientIdentity>,
         assigned_reservations: HashMap<u64, AssignedMaskReservation>,
@@ -1104,7 +1157,7 @@ pub mod node_rpc {
     }
 
     impl NodeRPCServerInternal {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 executions: HashMap::new(),
                 reserved_identities: HashMap::new(),
@@ -1127,7 +1180,7 @@ pub mod node_rpc {
             }
         }
 
-        fn register_execution(
+        pub(crate) fn register_execution(
             &mut self,
             execution_id: ExecutionId,
         ) -> Result<(), CoordinatorError> {
@@ -1162,7 +1215,7 @@ pub mod node_rpc {
             self.executions.remove(&execution_id).is_some()
         }
 
-        fn execution_state(
+        pub(crate) fn execution_state(
             &self,
             execution_id: ExecutionId,
         ) -> Option<Arc<Mutex<NodeRPCExecutionState>>> {
@@ -1195,7 +1248,7 @@ pub mod node_rpc {
             })
         }
 
-        fn assigned_mask_shares_for_client(
+        pub(crate) fn assigned_mask_shares_for_client(
             &self,
             id: &ClientIdentity,
             start: u64,
@@ -2469,6 +2522,156 @@ enum ReplayStep {
 impl CoordinatorRPCServerConnectionBase {
     pub fn new(internal: Arc<Mutex<CoordinatorRPCServerSharedBase>>, id: ClientIdentity) -> Self {
         Self { d: internal, id }
+    }
+
+    /// `submit_masked_inputs`, with the signature made by `session_key` instead of the caller's
+    /// own key when it is `Some`: a browser client's session key, which the browser listener has
+    /// already checked is bound to the caller. The submission records the key, and each node
+    /// accepts it only if that node bound the same session key to the same client itself.
+    pub(crate) async fn submit_masked_inputs_signed(
+        &self,
+        execution_id: ExecutionId,
+        first_index: u64,
+        masked_inputs: Vec<WireBytes>,
+        signature: Vec<u8>,
+        session_key: Option<Vec<u8>>,
+    ) -> RpcResult<()> {
+        // Snapshot and the state checks.
+        let (delivery, nonce, client_index) = {
+            let shared = self.d.lock().await;
+            let execution = shared.live_execution(execution_id)?;
+            if execution.round != Round::InputCollection {
+                return Err(wrong_round(Round::InputCollection, execution.round));
+            }
+            let Some(slot) = execution.admissions.slot_of(&self.id) else {
+                return Err(admission_refusal(AdmissionError::NotAdmitted {
+                    execution_id,
+                }));
+            };
+            let Some(range) = slot.admission.input_range else {
+                return Err(submission_refusal(
+                    SubmissionError::SubmissionOutsideAdmission { admitted: None },
+                ));
+            };
+            if !slot.reserved {
+                return Err(refusal(
+                    CoordinatorRPCBaseError::IndexNotReserved,
+                    "This client has not reserved its input range.",
+                ));
+            }
+            if slot.submission.is_some() {
+                return Err(refusal(
+                    CoordinatorRPCBaseError::MaskedInputAlreadySubmitted,
+                    "This client has already submitted its masked inputs.",
+                ));
+            }
+            if first_index != range.start || masked_inputs.len() as u64 != range.count.get() {
+                return Err(submission_refusal(
+                    SubmissionError::SubmissionOutsideAdmission {
+                        admitted: Some(range),
+                    },
+                ));
+            }
+            (
+                execution.delivery.clone(),
+                execution.registration_nonce,
+                slot.admission.client_index,
+            )
+        };
+
+        // Pure checks, no lock held.
+        for (offset, masked_input) in masked_inputs.iter().enumerate() {
+            let len = masked_input.len() as u64;
+            if len > MAX_MASKED_INPUT_BYTES {
+                return Err(submission_refusal(SubmissionError::MaskedInputTooLarge {
+                    reserved_index: first_index + offset as u64,
+                    len,
+                    max: MAX_MASKED_INPUT_BYTES,
+                }));
+            }
+        }
+        let signing_bytes = masked_inputs_signing_bytes(
+            execution_id,
+            nonce,
+            client_index,
+            first_index,
+            &masked_inputs,
+        );
+        if verify_identity_signature(
+            session_key.as_ref().unwrap_or(&self.id),
+            &signing_bytes,
+            &signature,
+        )
+        .is_err()
+        {
+            return Err(submission_refusal(SubmissionError::BadMaskedInputSignature));
+        }
+        let submission = Arc::new(MaskedInputSubmission {
+            client: self.id.clone(),
+            first_index,
+            masked_inputs,
+            signature,
+            session_key,
+        });
+
+        // Record and broadcast, under the delivery guard.
+        let _delivery_guard = delivery.lock().await;
+        let (entries, hook) = {
+            let mut shared = self.d.lock().await;
+            let hook = shared.hooks.during_masked_input_broadcast.clone();
+            let execution = shared.live_execution_mut(execution_id)?;
+            if execution.registration_nonce != nonce {
+                return Err(execution_not_found(execution_id));
+            }
+            if execution.round != Round::InputCollection {
+                return Err(wrong_round(Round::InputCollection, execution.round));
+            }
+            let slot = execution
+                .admissions
+                .slot_of_mut(&self.id)
+                .expect("bindings are never removed");
+            if slot.submission.is_some() {
+                return Err(refusal(
+                    CoordinatorRPCBaseError::MaskedInputAlreadySubmitted,
+                    "This client has already submitted its masked inputs.",
+                ));
+            }
+            slot.submission = Some(submission.clone());
+            execution.admissions.submission_order.push(client_index);
+            (execution.submission_sinks.take(), hook)
+        };
+
+        let json = EventRef::MaskedInputEvent {
+            submission: &submission,
+        }
+        .to_json();
+        let delivered = entries
+            .into_iter()
+            .filter_map(|mut entry| entry.try_send(json.clone()).then_some(entry))
+            .collect::<Vec<_>>();
+        pause_at(&hook).await;
+
+        let transitions = {
+            let mut shared = self.d.lock().await;
+            let quorum = shared.transition_quorum();
+            let roster_head = shared.mpc_nodes[0].clone();
+            let Some(execution) = shared.executions.get_mut(&execution_id) else {
+                return Ok(());
+            };
+            if let Some(reason) = execution.aborted.clone() {
+                drop(shared);
+                send_aborted(delivered, &reason);
+                return Ok(());
+            }
+            for entry in delivered {
+                execution.submission_sinks.park(entry);
+            }
+            // This input may have been the last one the `MPCExecution` precondition was waiting
+            // on: re-checking here makes the precondition a wait rather than a rejection.
+            execution.try_advance(quorum, &roster_head)
+        };
+        deliver_transitions(transitions);
+        Ok(())
     }
 
     /// Sends replayed items, then parks, looping while the history grows between looks. An
@@ -4080,135 +4283,8 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
         masked_inputs: Vec<WireBytes>,
         signature: Vec<u8>,
     ) -> RpcResult<()> {
-        // Snapshot and the state checks.
-        let (delivery, nonce, client_index) = {
-            let shared = self.d.lock().await;
-            let execution = shared.live_execution(execution_id)?;
-            if execution.round != Round::InputCollection {
-                return Err(wrong_round(Round::InputCollection, execution.round));
-            }
-            let Some(slot) = execution.admissions.slot_of(&self.id) else {
-                return Err(admission_refusal(AdmissionError::NotAdmitted {
-                    execution_id,
-                }));
-            };
-            let Some(range) = slot.admission.input_range else {
-                return Err(submission_refusal(
-                    SubmissionError::SubmissionOutsideAdmission { admitted: None },
-                ));
-            };
-            if !slot.reserved {
-                return Err(refusal(
-                    CoordinatorRPCBaseError::IndexNotReserved,
-                    "This client has not reserved its input range.",
-                ));
-            }
-            if slot.submission.is_some() {
-                return Err(refusal(
-                    CoordinatorRPCBaseError::MaskedInputAlreadySubmitted,
-                    "This client has already submitted its masked inputs.",
-                ));
-            }
-            if first_index != range.start || masked_inputs.len() as u64 != range.count.get() {
-                return Err(submission_refusal(
-                    SubmissionError::SubmissionOutsideAdmission {
-                        admitted: Some(range),
-                    },
-                ));
-            }
-            (
-                execution.delivery.clone(),
-                execution.registration_nonce,
-                slot.admission.client_index,
-            )
-        };
-
-        // Pure checks, no lock held.
-        for (offset, masked_input) in masked_inputs.iter().enumerate() {
-            let len = masked_input.len() as u64;
-            if len > MAX_MASKED_INPUT_BYTES {
-                return Err(submission_refusal(SubmissionError::MaskedInputTooLarge {
-                    reserved_index: first_index + offset as u64,
-                    len,
-                    max: MAX_MASKED_INPUT_BYTES,
-                }));
-            }
-        }
-        let signing_bytes = masked_inputs_signing_bytes(
-            execution_id,
-            nonce,
-            client_index,
-            first_index,
-            &masked_inputs,
-        );
-        if verify_identity_signature(&self.id, &signing_bytes, &signature).is_err() {
-            return Err(submission_refusal(SubmissionError::BadMaskedInputSignature));
-        }
-        let submission = Arc::new(MaskedInputSubmission {
-            client: self.id.clone(),
-            first_index,
-            masked_inputs,
-            signature,
-        });
-
-        // Record and broadcast, under the delivery guard.
-        let _delivery_guard = delivery.lock().await;
-        let (entries, hook) = {
-            let mut shared = self.d.lock().await;
-            let hook = shared.hooks.during_masked_input_broadcast.clone();
-            let execution = shared.live_execution_mut(execution_id)?;
-            if execution.registration_nonce != nonce {
-                return Err(execution_not_found(execution_id));
-            }
-            if execution.round != Round::InputCollection {
-                return Err(wrong_round(Round::InputCollection, execution.round));
-            }
-            let slot = execution
-                .admissions
-                .slot_of_mut(&self.id)
-                .expect("bindings are never removed");
-            if slot.submission.is_some() {
-                return Err(refusal(
-                    CoordinatorRPCBaseError::MaskedInputAlreadySubmitted,
-                    "This client has already submitted its masked inputs.",
-                ));
-            }
-            slot.submission = Some(submission.clone());
-            execution.admissions.submission_order.push(client_index);
-            (execution.submission_sinks.take(), hook)
-        };
-
-        let json = EventRef::MaskedInputEvent {
-            submission: &submission,
-        }
-        .to_json();
-        let delivered = entries
-            .into_iter()
-            .filter_map(|mut entry| entry.try_send(json.clone()).then_some(entry))
-            .collect::<Vec<_>>();
-        pause_at(&hook).await;
-
-        let transitions = {
-            let mut shared = self.d.lock().await;
-            let quorum = shared.transition_quorum();
-            let roster_head = shared.mpc_nodes[0].clone();
-            let Some(execution) = shared.executions.get_mut(&execution_id) else {
-                return Ok(());
-            };
-            if let Some(reason) = execution.aborted.clone() {
-                drop(shared);
-                send_aborted(delivered, &reason);
-                return Ok(());
-            }
-            for entry in delivered {
-                execution.submission_sinks.park(entry);
-            }
-            // This input may have been the last one the `MPCExecution` precondition was waiting
-            // on: re-checking here makes the precondition a wait rather than a rejection.
-            execution.try_advance(quorum, &roster_head)
-        };
-        deliver_transitions(transitions);
-        Ok(())
+        self.submit_masked_inputs_signed(execution_id, first_index, masked_inputs, signature, None)
+            .await
     }
 
     /// Proposes that `execution_id` advance to `next_round`.
@@ -4545,6 +4621,8 @@ pub struct OffChainCoordinatorServer<C: stoffel_mpc_coordinator_shared::rpc::RPC
     addr: String,
     state: Arc<Mutex<CoordinatorRPCServerSharedBase>>,
     server_handle: RPCServerHandle,
+    /// The browser listener, when started with one (`start_coord_with_browser_tls`).
+    browser_handle: Option<RPCServerHandle>,
     _sweeper: SweeperHandle,
     _connection: std::marker::PhantomData<C>,
 }
@@ -4733,6 +4811,57 @@ where
         limits: RpcServerLimits,
         client_identity: CohortTrust,
     ) -> Result<Self, CoordinatorError> {
+        Self::start_listeners(
+            shared,
+            addr,
+            port,
+            cert_der,
+            key_der,
+            limits,
+            client_identity,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::start_coord_with_client_identity`] plus an ordinary server-authenticated TLS
+    /// listener for browser clients (`browser`), sharing the same coordinator state. See
+    /// `browser_rpc`'s module doc for why browsers need a listener of their own.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_coord_with_browser_tls(
+        shared: CoordinatorRPCServerSharedBase,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        limits: RpcServerLimits,
+        client_identity: CohortTrust,
+        browser: crate::browser_rpc::BrowserListener,
+    ) -> Result<Self, CoordinatorError> {
+        Self::start_listeners(
+            shared,
+            addr,
+            port,
+            cert_der,
+            key_der,
+            limits,
+            client_identity,
+            Some(browser),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn start_listeners(
+        shared: CoordinatorRPCServerSharedBase,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        limits: RpcServerLimits,
+        client_identity: CohortTrust,
+        browser: Option<crate::browser_rpc::BrowserListener>,
+    ) -> Result<Self, CoordinatorError> {
         check_served_certificate(&shared, &cert_der)?;
         let state = Arc::new(Mutex::new(shared));
         let sweeper = SweeperHandle(spawn_deadline_sweeper(state.clone()));
@@ -4747,10 +4876,25 @@ where
                 client_identity,
             )
             .await?;
+        let browser_handle = match browser {
+            None => None,
+            Some(browser) => {
+                let methods =
+                    crate::browser_rpc::coordinator_browser_methods(state.clone(), &browser);
+                match crate::browser_rpc::start_browser_listener(&browser, methods).await {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        server_handle.shutdown().await;
+                        return Err(error);
+                    }
+                }
+            }
+        };
         Ok(Self {
             addr: String::from(addr),
             state,
             server_handle,
+            browser_handle,
             _sweeper: sweeper,
             _connection: std::marker::PhantomData,
         })
@@ -4805,7 +4949,35 @@ where
         limits: RpcServerLimits,
         client_identity: CohortTrust,
     ) -> Result<(), CoordinatorError> {
-        let server = Self::start_coord_with_client_identity(
+        Self::start_coord_one_off_with_browser_tls(
+            shared,
+            addr,
+            port,
+            cert_der,
+            key_der,
+            shutdown,
+            limits,
+            client_identity,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::start_coord_one_off_with_client_identity`], with a browser listener when
+    /// `browser` is given (see [`Self::start_coord_with_browser_tls`]).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_coord_one_off_with_browser_tls(
+        shared: CoordinatorRPCServerSharedBase,
+        addr: &str,
+        port: u16,
+        cert_der: Vec<u8>,
+        key_der: Vec<u8>,
+        shutdown: OneOffShutdownConfig,
+        limits: RpcServerLimits,
+        client_identity: CohortTrust,
+        browser: Option<crate::browser_rpc::BrowserListener>,
+    ) -> Result<(), CoordinatorError> {
+        let server = Self::start_listeners(
             shared,
             addr,
             port,
@@ -4813,6 +4985,7 @@ where
             key_der,
             limits,
             client_identity,
+            browser,
         )
         .await?;
         let state = server.state();
@@ -4846,8 +5019,55 @@ where
     /// Stops the listener and the deadline sweeper. Dropping the server state closes its
     /// connections.
     pub async fn shutdown(self) {
+        if let Some(browser_handle) = self.browser_handle {
+            browser_handle.shutdown().await;
+        }
         self.server_handle.shutdown().await;
     }
+}
+
+/// Checks one submission's signature as a node does before unmasking: by the client's identity
+/// key, or, when the submission names a browser session key, by that key, and only if
+/// `browser_sessions` (this node's own) bound it to the same client in this execution. An
+/// accepted session becomes the one the client's outputs are sealed to.
+async fn verify_submission(
+    execution_id: ExecutionId,
+    registration_nonce: RegistrationNonce,
+    client_index: ClientIndex,
+    submission: &MaskedInputSubmission,
+    browser_sessions: Option<&crate::browser_rpc::BrowserSessions>,
+) -> Result<(), CoordinatorError> {
+    let refused = || CoordinatorError::Submission(SubmissionError::BadMaskedInputSignature);
+    let signing_bytes = masked_inputs_signing_bytes(
+        execution_id,
+        registration_nonce,
+        client_index,
+        submission.first_index,
+        &submission.masked_inputs,
+    );
+    let Some(session_key) = &submission.session_key else {
+        return verify_identity_signature(
+            &submission.client,
+            &signing_bytes,
+            &submission.signature,
+        )
+        .map_err(|_| refused());
+    };
+    let Some(sessions) = browser_sessions else {
+        return Err(refused());
+    };
+    if !sessions
+        .is_bound(execution_id, &submission.client, session_key)
+        .await
+    {
+        return Err(refused());
+    }
+    verify_identity_signature(session_key, &signing_bytes, &submission.signature)
+        .map_err(|_| refused())?;
+    sessions
+        .pin_submitting_session(execution_id, &submission.client, session_key)
+        .await;
+    Ok(())
 }
 
 /// Refuses a listener certificate whose key is not the key `shared` was built for.
@@ -4877,6 +5097,9 @@ pub struct OffChainCoordinatorClient<F: FftField, S: ShareBound<F>> {
     admission: Option<(ClientAdmission, RegistrationNonce)>,
     /// A node's admission set, stored by `get_client_admissions`.
     agreed: Option<AgreedAdmissions>,
+    /// For a node serving browser clients, the sessions its own browser listener bound
+    /// (`NodeRPCServer::browser_sessions`).
+    browser_sessions: Option<crate::browser_rpc::BrowserSessions>,
     _phantom: std::marker::PhantomData<(F, S)>,
 }
 
@@ -4898,8 +5121,21 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
             key_der: link.key_der,
             admission: None,
             agreed: None,
+            browser_sessions: None,
             _phantom: std::marker::PhantomData,
         }
+    }
+
+    /// For a node that serves browser clients: the sessions its browser listener bound
+    /// (`NodeRPCServer::browser_sessions`). A browser client's masked inputs are signed with a
+    /// session key rather than its identity key; `wait_for_inputs` accepts that signature only
+    /// for a session this node bound to the same client in this execution, and
+    /// `send_output_shares` seals a browser client's outputs to the encryption key of the
+    /// session that submitted its inputs (or, for an output-only client, the one it bound last).
+    /// Without them, a browser client's submission is refused here.
+    pub fn with_browser_sessions(mut self, sessions: crate::browser_rpc::BrowserSessions) -> Self {
+        self.browser_sessions = Some(sessions);
+        self
     }
 
     /// `CoordinatorLink::connect` + `from_link`. The roster supplies `n` and `t`.
@@ -5215,17 +5451,14 @@ impl<F: FftField, S: ShareBound<F>> Coordinator<F, S> for OffChainCoordinatorCli
                 .ok_or(CoordinatorError::Submission(
                     SubmissionError::BadMaskedInputSignature,
                 ))?;
-            let signing_bytes = masked_inputs_signing_bytes(
+            verify_submission(
                 self.execution_id,
                 registration_nonce,
                 record.client_index,
-                submission.first_index,
-                &submission.masked_inputs,
-            );
-            verify_identity_signature(&submission.client, &signing_bytes, &submission.signature)
-                .map_err(|_| {
-                    CoordinatorError::Submission(SubmissionError::BadMaskedInputSignature)
-                })?;
+                submission,
+                self.browser_sessions.as_ref(),
+            )
+            .await?;
         }
         let mut map: HashMap<ClientIdentity, Vec<S>> = HashMap::new();
         for (_, client, input) in Self::unmask_submissions(&submissions, &mask_shares)? {
@@ -5463,6 +5696,15 @@ impl<F: FftField, S: ShareBound<F>> Coordinator<F, S> for OffChainCoordinatorCli
             });
         };
 
+        // A browser client cannot decrypt with its identity key (a passkey, or a WebCrypto
+        // signing key): seal to the encryption key of the session this node bound for it.
+        let key = match &self.browser_sessions {
+            Some(sessions) => sessions
+                .output_key(self.execution_id, &client_id)
+                .await
+                .unwrap_or(key),
+            None => key,
+        };
         let client_pk = <KemImpl as Kem>::PublicKey::from_bytes(&key)
             .map_err(|_| CoordinatorError::ParsingPublicKeyFailed)?;
         let mut output_shares_bytes = Vec::new();
@@ -5546,6 +5788,7 @@ mod wire_tests {
             first_index: 3,
             masked_inputs: vec![WireBytes(vec![1, 2]), WireBytes(vec![3])],
             signature: vec![9; 72],
+            session_key: None,
         };
         assert_eq!(
             EventRef::MaskedInputEvent {
@@ -5613,6 +5856,8 @@ mod wire_tests {
                     MAX_INPUTS_PER_SLOT as usize
                 ],
                 signature: signature.clone(),
+                // A browser submission also names its session key.
+                session_key: Some(vec![0x04; 65]),
             },
         };
         let event_len = notification_len("sub_masked_inputs", &event);
@@ -5728,6 +5973,7 @@ mod wire_bytes_tests {
             first_index: 0,
             masked_inputs: vec![WireBytes(vec![1, 2, 3])],
             signature: vec![9],
+            session_key: None,
         };
         let json = serde_json::to_value(&submission).unwrap();
         assert_eq!(json["masked_inputs"], serde_json::json!(["AQID"]));
@@ -5744,5 +5990,91 @@ mod wire_bytes_tests {
             serde_json::json!({"reserved_index": 0, "share_bytes": [7]})
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod verify_submission_tests {
+    use super::*;
+    use crate::browser_rpc::BrowserSessions;
+
+    fn key_and_identity() -> (rcgen::KeyPair, ClientIdentity) {
+        let cert = stoffel_mpc_coordinator_shared::self_signed_certs::client_cert();
+        let identity = SpkiDer::from_certificate_der(cert.cert.der())
+            .unwrap()
+            .client_identity();
+        let key = rcgen::KeyPair::try_from(cert.signing_key.serialize_der().as_slice()).unwrap();
+        (key, identity)
+    }
+
+    fn signed(
+        key: &rcgen::KeyPair,
+        client: &ClientIdentity,
+        session_key: Option<Vec<u8>>,
+        nonce: RegistrationNonce,
+    ) -> MaskedInputSubmission {
+        let execution_id = ExecutionId::from_bytes([7; 32]);
+        let masked_inputs = vec![WireBytes(vec![1, 2, 3])];
+        let bytes =
+            masked_inputs_signing_bytes(execution_id, nonce, ClientIndex(0), 0, &masked_inputs);
+        MaskedInputSubmission {
+            client: client.clone(),
+            first_index: 0,
+            masked_inputs,
+            signature: sign_with_pkcs8(KeyAlgorithm::EcdsaP256, &key.serialize_der(), &bytes)
+                .unwrap(),
+            session_key,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_signed_submission_needs_a_session_this_node_bound() {
+        let execution_id = ExecutionId::from_bytes([7; 32]);
+        let nonce = RegistrationNonce::from_bytes([3; 32]);
+        let (client_key, client) = key_and_identity();
+        let (session, session_key) = key_and_identity();
+        let verify = |submission: MaskedInputSubmission, sessions: Option<BrowserSessions>| async move {
+            verify_submission(
+                execution_id,
+                nonce,
+                ClientIndex(0),
+                &submission,
+                sessions.as_ref(),
+            )
+            .await
+        };
+
+        // A native client signs with its own key; no sessions are needed.
+        verify(signed(&client_key, &client, None, nonce), None)
+            .await
+            .expect("the identity key's signature");
+
+        let by_session = signed(&session, &client, Some(session_key.clone()), nonce);
+        assert!(
+            verify(by_session.clone(), None).await.is_err(),
+            "no session table"
+        );
+        let sessions = BrowserSessions::default();
+        assert!(
+            verify(by_session.clone(), Some(sessions.clone()))
+                .await
+                .is_err(),
+            "a session this node never bound"
+        );
+
+        sessions
+            .bind_for_test(execution_id, &client, &session_key, b"ecdh")
+            .await;
+        verify(by_session, Some(sessions.clone()))
+            .await
+            .expect("a session this node bound");
+        assert_eq!(
+            sessions.output_key(execution_id, &client).await,
+            Some(b"ecdh".to_vec())
+        );
+
+        // Naming the bound key does not help a signature made by another key.
+        let forged = signed(&client_key, &client, Some(session_key), nonce);
+        assert!(verify(forged, Some(sessions)).await.is_err());
     }
 }

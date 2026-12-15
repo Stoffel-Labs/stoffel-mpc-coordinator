@@ -11,6 +11,7 @@ use clap::{ArgGroup, Parser, ValueEnum};
 use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
+use stoffel_mpc_coordinator_off_chain::browser_rpc::BrowserListener;
 use stoffel_mpc_coordinator_off_chain::{
     CoordinatorRPCServerSharedBase, ExecutionRequest, OffChainCoordinatorConnection,
     OffChainCoordinatorServer, OneOffShutdownConfig, DEFAULT_ONE_OFF_SHUTDOWN_GRACE,
@@ -19,7 +20,7 @@ use stoffel_mpc_coordinator_shared::rpc::{caller_identity, RpcServerLimits};
 use stoffel_mpc_coordinator_shared::self_signed_certs::{parse_ca_root, CohortTrust};
 use stoffel_mpc_coordinator_shared::{
     program_hash_of, AdmissionPolicy, ClientIdentity, ClientIndex, ClientSlotSpec, ClientSlotTable,
-    CoordinatorError, ExecutionDeadlines, NodeCertificateDer, NodeRoster, PinError,
+    CoordinatorError, ExecutionDeadlines, KeyAlgorithm, NodeCertificateDer, NodeRoster, PinError,
     PreRegisteredClient, RegistrationError, RosterError, SpkiDer, UnixSeconds,
 };
 use stoffel_vm_types::compiled_binary::{ClientIoManifest, CompiledBinary};
@@ -134,6 +135,72 @@ struct Args {
     /// and --cohort-ca-root is not given.
     #[arg(long)]
     allow_self_signed_cohort: bool,
+
+    /// Bind address for an additional browser-client listener, served over ordinary
+    /// server-authenticated TLS instead of the mutual TLS --addr/--port uses: a browser cannot
+    /// present a TLS client certificate (see stoffel_mpc_coordinator_off_chain::browser_rpc).
+    #[arg(
+        long,
+        requires = "browser_tls_cert_chain",
+        requires = "browser_tls_key",
+        requires = "webauthn_rp_id"
+    )]
+    browser_addr: Option<String>,
+
+    #[arg(long, default_value_t = 31416)]
+    browser_port: u16,
+
+    /// PEM certificate chain (leaf first) for the browser listener. Typically CA-issued (e.g.
+    /// Let's Encrypt/ACM): browsers reject a self-signed certificate on a raw WebSocket handshake
+    /// outright, with no prompt to accept it.
+    #[arg(long, requires = "browser_addr")]
+    browser_tls_cert_chain: Option<String>,
+
+    /// PEM private key for --browser-tls-cert-chain.
+    #[arg(long, requires = "browser_addr")]
+    browser_tls_key: Option<String>,
+
+    /// WebAuthn relying party ID for browser passkey binds: the site's own hostname exactly as
+    /// it appears in the URL bar of the pages that call `navigator.credentials.get()` (e.g.
+    /// `vote.example.com`), not a bind address. The nodes' browser listeners must use the same.
+    #[arg(long, requires = "browser_addr")]
+    webauthn_rp_id: Option<String>,
+
+    /// Directory of registered clients' raw public-key files (`{client_name}.crt`). With
+    /// --client-credential-id-dir, lets a passkey bind look its credential up directly instead
+    /// of scanning the execution's pre-registered identities.
+    #[arg(long, requires = "browser_addr", requires = "client_credential_id_dir")]
+    client_cert_dir: Option<String>,
+
+    /// Directory of registered clients' WebAuthn credential-ID files (`{client_name}.id`, raw
+    /// `credential.rawId` bytes); see --client-cert-dir.
+    #[arg(long, requires = "client_cert_dir")]
+    client_credential_id_dir: Option<String>,
+}
+
+/// The browser listener --browser-addr asks for, if any.
+fn browser_listener(
+    args: &Args,
+    limits: RpcServerLimits,
+) -> Result<Option<BrowserListener>, RunCoordError> {
+    let Some(addr) = &args.browser_addr else {
+        return Ok(None);
+    };
+    let required =
+        |value: &Option<String>| value.clone().expect("clap requires it with --browser-addr");
+    Ok(Some(BrowserListener {
+        addr: addr.clone(),
+        port: args.browser_port,
+        cert_chain_pem: read(&required(&args.browser_tls_cert_chain))?,
+        key_pem: read(&required(&args.browser_tls_key))?,
+        webauthn_rp_id: required(&args.webauthn_rp_id),
+        client_credential_id_dirs: args
+            .client_cert_dir
+            .as_ref()
+            .zip(args.client_credential_id_dir.as_ref())
+            .map(|(cert_dir, credential_id_dir)| (cert_dir.into(), credential_id_dir.into())),
+        limits,
+    }))
 }
 
 /// Why `run-coord` refuses to start. Every variant exits 2.
@@ -241,6 +308,20 @@ fn identity_of_certificate(path: &str) -> Result<ClientIdentity, RunCoordError> 
     })
 }
 
+/// A pre-registered client's identity: its certificate's key, or, for a browser client that
+/// authenticates with a passkey, the passkey's raw public key (an uncompressed P-256 point, as
+/// the client catalog stores it), which has no certificate.
+fn identity_of_client(path: &str) -> Result<ClientIdentity, RunCoordError> {
+    let bytes = read(path)?;
+    if KeyAlgorithm::of_client_identity(&bytes) == Some(KeyAlgorithm::EcdsaP256) {
+        return Ok(bytes);
+    }
+    caller_identity(&bytes).map_err(|source| RunCoordError::Certificate {
+        path: path.to_string(),
+        source,
+    })
+}
+
 fn spki_of_certificate(path: &str) -> Result<SpkiDer, RunCoordError> {
     SpkiDer::from_certificate_der(&read(path)?).map_err(|source| RunCoordError::Certificate {
         path: path.to_string(),
@@ -310,7 +391,7 @@ fn pre_registered_clients(
         (Some(_), Some(_)) => Err(RunCoordError::ClientCertsAndBindings),
         (Some(certs), None) => certs
             .iter()
-            .map(|path| identity_of_certificate(path))
+            .map(|path| identity_of_client(path))
             .collect::<Result<Vec<_>, _>>()
             .map(in_slot_order),
         (None, Some(bindings)) => {
@@ -330,7 +411,7 @@ fn pre_registered_clients(
                 if bound.is_some() {
                     return Err(RunCoordError::DuplicateClientBinding { slot });
                 }
-                *bound = Some(identity_of_certificate(path)?);
+                *bound = Some(identity_of_client(path)?);
             }
             clients
                 .into_iter()
@@ -451,12 +532,19 @@ async fn run(args: Args) -> Result<(), RunCoordError> {
         max_connections: args.max_connections,
         ..RpcServerLimits::default()
     };
+    let browser = browser_listener(&args, limits)?;
+    if let Some(browser) = &browser {
+        println!(
+            "Browser listener on {}:{} (WebAuthn relying party {})",
+            browser.addr, browser.port, browser.webauthn_rp_id
+        );
+    }
     if args.one_off {
         println!(
             "Listening on {}:{} (one-off execution {execution_id})",
             args.addr, args.port
         );
-        OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord_one_off_with_client_identity(
+        OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord_one_off_with_browser_tls(
             state,
             &args.addr,
             args.port,
@@ -468,21 +556,39 @@ async fn run(args: Args) -> Result<(), RunCoordError> {
             },
             limits,
             client_identity,
+            browser,
         )
         .await?;
         println!("Execution {execution_id} drained, exiting");
     } else {
-        let _coordinator =
-            OffChainCoordinatorServer::<OffChainCoordinatorConnection>::start_coord_with_client_identity(
-                state,
-                &args.addr,
-                args.port,
-                server_cert_der,
-                server_key_der,
-                limits,
-                client_identity,
-            )
-            .await?;
+        type Server = OffChainCoordinatorServer<OffChainCoordinatorConnection>;
+        let _coordinator = match browser {
+            Some(browser) => {
+                Server::start_coord_with_browser_tls(
+                    state,
+                    &args.addr,
+                    args.port,
+                    server_cert_der,
+                    server_key_der,
+                    limits,
+                    client_identity,
+                    browser,
+                )
+                .await?
+            }
+            None => {
+                Server::start_coord_with_client_identity(
+                    state,
+                    &args.addr,
+                    args.port,
+                    server_cert_der,
+                    server_key_der,
+                    limits,
+                    client_identity,
+                )
+                .await?
+            }
+        };
         println!("Listening on {}:{}", args.addr, args.port);
         std::future::pending::<()>().await;
     }
@@ -575,6 +681,84 @@ mod tests {
 
     fn parse(arguments: Vec<String>) -> Result<Args, clap::Error> {
         Args::try_parse_from(arguments)
+    }
+
+    #[test]
+    fn a_pre_registered_client_is_a_certificate_or_a_raw_passkey_key() {
+        let fixture = Fixture::new("passkey");
+        let certificate = fixture.path("client1.crt");
+        assert_eq!(
+            identity_of_client(&certificate).unwrap(),
+            identity_of_certificate(&certificate).unwrap()
+        );
+
+        let mut passkey = vec![0x04];
+        passkey.extend(identity_of_certificate(&certificate).unwrap()[1..].iter());
+        let raw = fixture.path("passkey.crt");
+        fs::write(&raw, &passkey).unwrap();
+        assert_eq!(identity_of_client(&raw).unwrap(), passkey);
+
+        let garbage = fixture.path("garbage.crt");
+        fs::write(&garbage, [0x04, 1, 2]).unwrap();
+        assert!(matches!(
+            identity_of_client(&garbage),
+            Err(RunCoordError::Certificate { .. })
+        ));
+    }
+
+    #[test]
+    fn browser_flags_come_together_and_build_the_listener() {
+        let fixture = Fixture::new("browser");
+        let with = |extra: &[&str]| {
+            let mut arguments = fixture.base_args();
+            arguments.extend(["--hash".to_string(), "00".repeat(32)]);
+            arguments.extend(extra.iter().map(|argument| argument.to_string()));
+            parse(arguments)
+        };
+        let chain = fixture.path("browser.pem");
+        let key = fixture.path("browser.key");
+        fs::write(&chain, b"chain").unwrap();
+        fs::write(&key, b"key").unwrap();
+
+        assert!(
+            browser_listener(&with(&[]).unwrap(), RpcServerLimits::default())
+                .unwrap()
+                .is_none()
+        );
+        assert!(with(&["--browser-addr", "0.0.0.0"]).is_err());
+        assert!(with(&["--webauthn-rp-id", "vote.example.com"]).is_err());
+        let complete = [
+            "--browser-addr",
+            "0.0.0.0",
+            "--browser-tls-cert-chain",
+            &chain,
+            "--browser-tls-key",
+            &key,
+            "--webauthn-rp-id",
+            "vote.example.com",
+        ];
+        let listener = browser_listener(&with(&complete).unwrap(), RpcServerLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(listener.port, 31416);
+        assert_eq!(listener.cert_chain_pem, b"chain");
+        assert_eq!(listener.webauthn_rp_id, "vote.example.com");
+        assert!(listener.client_credential_id_dirs.is_none());
+
+        let mut half_catalog = complete.to_vec();
+        half_catalog.extend(["--client-cert-dir", "certs"]);
+        assert!(
+            with(&half_catalog).is_err(),
+            "the catalog takes both directories"
+        );
+        half_catalog.extend(["--client-credential-id-dir", "ids"]);
+        let listener = browser_listener(&with(&half_catalog).unwrap(), RpcServerLimits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            listener.client_credential_id_dirs,
+            Some(("certs".into(), "ids".into()))
+        );
     }
 
     #[test]
