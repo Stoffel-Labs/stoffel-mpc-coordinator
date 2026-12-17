@@ -397,8 +397,49 @@ impl AdmissionPolicy {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AssociationRequest {
-    /// `None` binds the lowest-numbered free slot under `Open`.
-    pub slot: Option<ClientIndex>,
+    /// Under `Open`, the lowest-numbered free slot of these is bound. Under `PreRegistered`, the
+    /// client's registered slot has to be one of them.
+    pub slots: ClientSlotRange,
+}
+
+/// The client slots from `first` to `last`, both included. A client that can use several slots
+/// cannot know how many an execution has, so `last` may lie beyond them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClientSlotRange {
+    pub first: ClientIndex,
+    pub last: ClientIndex,
+}
+
+impl ClientSlotRange {
+    /// Every slot an execution can have.
+    pub const ALL: Self = Self {
+        first: ClientIndex(0),
+        last: ClientIndex(u32::MAX),
+    };
+
+    pub fn contains(&self, slot: ClientIndex) -> bool {
+        (self.first..=self.last).contains(&slot)
+    }
+}
+
+/// The range of this one slot.
+impl From<ClientIndex> for ClientSlotRange {
+    fn from(slot: ClientIndex) -> Self {
+        Self {
+            first: slot,
+            last: slot,
+        }
+    }
+}
+
+impl fmt::Display for ClientSlotRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.first == self.last {
+            write!(f, "{}", self.first)
+        } else {
+            write!(f, "{}-{}", self.first, self.last)
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,11 +491,6 @@ pub enum AdmissionError {
         execution_id: ExecutionId,
         current: Round,
     },
-    #[error("every one of the {capacity} client slots of execution {execution_id} is bound")]
-    CapacityExhausted {
-        execution_id: ExecutionId,
-        capacity: u32,
-    },
     #[error("execution {execution_id} has {slots} client slots; slot {requested} does not exist")]
     SlotOutOfRange {
         execution_id: ExecutionId,
@@ -466,12 +502,17 @@ pub enum AdmissionError {
         execution_id: ExecutionId,
         requested: ClientIndex,
     },
+    #[error("every client slot in {requested} of execution {execution_id} is bound")]
+    SlotRangeTaken {
+        execution_id: ExecutionId,
+        requested: ClientSlotRange,
+    },
     #[error("execution {execution_id} admits only pre-registered clients, and this is not one")]
     NotPreRegistered { execution_id: ExecutionId },
     #[error("this client is pre-registered for slot {registered}, not slot {requested}")]
     PreRegisteredSlotMismatch {
         registered: ClientIndex,
-        requested: ClientIndex,
+        requested: ClientSlotRange,
     },
     #[error(
         "client slot {client_index} receives outputs, which can be sealed only to a P-256 key"

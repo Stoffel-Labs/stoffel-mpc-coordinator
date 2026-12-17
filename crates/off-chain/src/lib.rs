@@ -1725,7 +1725,7 @@ pub enum CoordinatorRPCBaseError {
     ClientAlreadyReserved = 14,
     ExecutionNotFound = 16,
     AssociationClosed = 20,
-    CapacityExhausted = 21,
+    SlotRangeTaken = 21,
     SlotOutOfRange = 22,
     SlotTaken = 23,
     NotPreRegistered = 24,
@@ -1758,7 +1758,7 @@ impl CoordinatorRPCBaseError {
         Self::ClientAlreadyReserved,
         Self::ExecutionNotFound,
         Self::AssociationClosed,
-        Self::CapacityExhausted,
+        Self::SlotRangeTaken,
         Self::SlotOutOfRange,
         Self::SlotTaken,
         Self::NotPreRegistered,
@@ -1811,7 +1811,7 @@ impl CoordinatorRPCBaseError {
     pub const fn of_admission(error: &AdmissionError) -> Self {
         match error {
             AdmissionError::AssociationClosed { .. } => Self::AssociationClosed,
-            AdmissionError::CapacityExhausted { .. } => Self::CapacityExhausted,
+            AdmissionError::SlotRangeTaken { .. } => Self::SlotRangeTaken,
             AdmissionError::SlotOutOfRange { .. } => Self::SlotOutOfRange,
             AdmissionError::SlotTaken { .. } => Self::SlotTaken,
             AdmissionError::NotPreRegistered { .. } => Self::NotPreRegistered,
@@ -4010,15 +4010,13 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             return match &slot.request {
                 Some(recorded) if *recorded == request => Ok(slot.admission.clone()),
                 None => {
-                    if let Some(requested) = request.slot {
-                        if requested != slot.admission.client_index {
-                            return Err(admission_refusal(
-                                AdmissionError::PreRegisteredSlotMismatch {
-                                    registered: slot.admission.client_index,
-                                    requested,
-                                },
-                            ));
-                        }
+                    if !request.slots.contains(slot.admission.client_index) {
+                        return Err(admission_refusal(
+                            AdmissionError::PreRegisteredSlotMismatch {
+                                registered: slot.admission.client_index,
+                                requested: request.slots,
+                            },
+                        ));
                     }
                     slot.request = Some(request);
                     Ok(slot.admission.clone())
@@ -4045,37 +4043,34 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                     execution_id,
                 }));
             }
-            AdmissionPolicy::Open => request.slot,
+            AdmissionPolicy::Open => request.slots,
         };
 
         // 8. Slot.
         let capacity = registration.request.client_slots.capacity();
-        let client_index = match requested {
-            Some(requested) => {
-                if requested.0 >= capacity {
-                    return Err(admission_refusal(AdmissionError::SlotOutOfRange {
-                        execution_id,
-                        requested,
-                        slots: capacity,
-                    }));
+        if requested.first.0 >= capacity {
+            return Err(admission_refusal(AdmissionError::SlotOutOfRange {
+                execution_id,
+                requested: requested.first,
+                slots: capacity,
+            }));
+        }
+        let Some(client_index) = (requested.first.0..capacity)
+            .map(ClientIndex)
+            .take_while(|slot| requested.contains(*slot))
+            .find(|slot| execution.admissions.slot(*slot).is_none())
+        else {
+            return Err(admission_refusal(if requested.first == requested.last {
+                AdmissionError::SlotTaken {
+                    execution_id,
+                    requested: requested.first,
                 }
-                if execution.admissions.slot(requested).is_some() {
-                    return Err(admission_refusal(AdmissionError::SlotTaken {
-                        execution_id,
-                        requested,
-                    }));
+            } else {
+                AdmissionError::SlotRangeTaken {
+                    execution_id,
+                    requested,
                 }
-                requested
-            }
-            None => match execution.admissions.slots.iter().position(Option::is_none) {
-                Some(position) => ClientIndex(position as u32),
-                None => {
-                    return Err(admission_refusal(AdmissionError::CapacityExhausted {
-                        execution_id,
-                        capacity,
-                    }));
-                }
-            },
+            }));
         };
 
         // 9. Output slots need a key output shares can be sealed to.

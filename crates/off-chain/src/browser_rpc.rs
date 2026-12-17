@@ -57,8 +57,8 @@ use std::{
 };
 use stoffel_mpc_coordinator_shared::{
     rpc::{RPCServerHandle, RpcServerLimits},
-    AdmissionPolicy, AssociationRequest, ClientAdmission, ClientIndex, CoordinatorError,
-    ExecutionId, OutputRights, RegistrationNonce,
+    AdmissionPolicy, AssociationRequest, ClientAdmission, ClientIndex, ClientSlotRange,
+    CoordinatorError, ExecutionId, OutputRights, RegistrationNonce,
 };
 use tokio::sync::Mutex;
 
@@ -203,8 +203,8 @@ struct BindWebauthnIdentityToNode {
 /// Request body for `browser_bind_open_identity`, on the coordinator and on the nodes. A browser
 /// joining an open execution has no registered identity: its session ECDSA key is its identity,
 /// and `signature` (raw `r || s`, by that key, over `open_bind_challenge`) shows it holds the
-/// key. `client_slot` is read by the coordinator only, which binds that slot, or the lowest free
-/// one when absent, exactly as `associate_client` does for a native client.
+/// key. Only the coordinator reads `client_slots`, and requires it: it binds the lowest free one,
+/// exactly as `associate_client` does for a native client.
 #[derive(Clone, Debug, Deserialize)]
 struct BindOpenIdentity {
     execution_id: ExecutionId,
@@ -212,7 +212,7 @@ struct BindOpenIdentity {
     ecdh_public_key: Vec<u8>,
     signature: Vec<u8>,
     #[serde(default)]
-    client_slot: Option<u32>,
+    client_slots: Option<ClientSlotRange>,
 }
 
 /// A bind's answer. `client_admission` is the slot the coordinator bound, which the browser
@@ -891,7 +891,10 @@ pub(crate) fn coordinator_browser_methods(
                         client_identity.clone(),
                     ),
                     call.execution_id,
-                    AssociationRequest { slot: None },
+                    // The passkey's registration fixes the slot.
+                    AssociationRequest {
+                        slots: ClientSlotRange::ALL,
+                    },
                 )
                 .await?;
                 let session_token = state
@@ -924,6 +927,13 @@ pub(crate) fn coordinator_browser_methods(
             "browser_bind_open_identity",
             |params, state, _| async move {
                 let call: BindOpenIdentity = params.one()?;
+                let slots = call.client_slots.ok_or_else(|| {
+                    ErrorObjectOwned::owned(
+                        jsonrpsee::types::ErrorCode::InvalidParams.code(),
+                        "client_slots is required: the first and the last slot this client takes",
+                        None::<()>,
+                    )
+                })?;
                 let identity = verify_open_bind(
                     call.execution_id,
                     &call.ecdsa_public_key,
@@ -936,9 +946,7 @@ pub(crate) fn coordinator_browser_methods(
                         identity.clone(),
                     ),
                     call.execution_id,
-                    AssociationRequest {
-                        slot: call.client_slot.map(ClientIndex),
-                    },
+                    AssociationRequest { slots },
                 )
                 .await?;
                 let session_token = state
@@ -2380,7 +2388,7 @@ mod tests {
     fn open_bind_params(
         signing_key: &SigningKey,
         ecdh_public_key: &[u8],
-        client_slot: Option<u32>,
+        client_slots: Option<ClientSlotRange>,
     ) -> serde_json::Value {
         let ecdsa_public_key = uncompressed_public_key(signing_key);
         let challenge = open_bind_challenge(execution_id(), &ecdsa_public_key, ecdh_public_key);
@@ -2390,7 +2398,7 @@ mod tests {
             "ecdsa_public_key": ecdsa_public_key,
             "ecdh_public_key": ecdh_public_key,
             "signature": signature.to_bytes().to_vec(),
-            "client_slot": client_slot,
+            "client_slots": client_slots,
         })
     }
 
@@ -2484,7 +2492,7 @@ mod tests {
         let response = call(
             &methods,
             "browser_bind_open_identity",
-            open_bind_params(&voter, b"ecdh-a", None),
+            open_bind_params(&voter, b"ecdh-a", Some(ClientSlotRange::ALL)),
         )
         .await
         .expect("a browser binds a free slot of an open execution");
@@ -2496,7 +2504,7 @@ mod tests {
         let again = call(
             &methods,
             "browser_bind_open_identity",
-            open_bind_params(&voter, b"ecdh-a", None),
+            open_bind_params(&voter, b"ecdh-a", Some(ClientSlotRange::ALL)),
         )
         .await
         .expect("binding again is idempotent");
@@ -2513,13 +2521,24 @@ mod tests {
         let shared = coordinator(voter_slots(1), AdmissionPolicy::Open);
         let methods = coordinator_browser_methods(shared, &browser_listener());
 
-        let mut bad_signature = open_bind_params(&voter, b"ecdh", None);
+        assert!(
+            call(
+                &methods,
+                "browser_bind_open_identity",
+                open_bind_params(&voter, b"ecdh", None),
+            )
+            .await
+            .is_err(),
+            "a browser has to say which slots it can use"
+        );
+
+        let mut bad_signature = open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL));
         bad_signature["ecdh_public_key"] = serde_json::json!(b"other-ecdh".to_vec());
         assert!(call(&methods, "browser_bind_open_identity", bad_signature)
             .await
             .is_err());
 
-        let mut compressed = open_bind_params(&voter, b"ecdh", None);
+        let mut compressed = open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL));
         compressed["ecdsa_public_key"] = serde_json::json!(VerifyingKey::from(&voter)
             .to_encoded_point(true)
             .as_bytes()
@@ -2533,7 +2552,7 @@ mod tests {
         assert!(call(
             &methods,
             "browser_bind_open_identity",
-            open_bind_params(&voter, b"ecdh", None),
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
         )
         .await
         .is_err());
@@ -2548,7 +2567,7 @@ mod tests {
         let response = call(
             &methods,
             "browser_bind_open_identity",
-            open_bind_params(&voter, b"ecdh", None),
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
         )
         .await
         .unwrap();
@@ -2626,7 +2645,7 @@ mod tests {
         let response = call(
             &methods,
             "browser_bind_open_identity",
-            open_bind_params(&voter, b"ecdh", None),
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
         )
         .await
         .unwrap();
@@ -2767,7 +2786,7 @@ mod tests {
         let relayed_bind = call(
             &honest,
             "browser_bind_open_identity",
-            open_bind_params(&voter, b"ecdh", None),
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
         )
         .await
         .expect("a bind names no server, so relaying it succeeds");

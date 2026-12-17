@@ -32,7 +32,7 @@ use stoffel_mpc_coordinator_shared::NodeRPCError;
 use stoffel_mpc_coordinator_shared::{
     masked_inputs_signing_bytes, sealed_output_signing_bytes, sign_with_pkcs8, AbortReason,
     AdmissionError, AdmissionPolicy, AdmissionPolicyKind, AssociationRequest, ClientAdmission,
-    ClientIndex, ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
+    ClientIndex, ClientSlotRange, ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
     ExecutionDeadlines, ExecutionOutcome, InputRange, KeyAlgorithm, NodeCertificateDer, NodeRoster,
     NodeRosterWire, OutputRights, PreRegisteredClient, RegistrationError, RegistrationNonce,
     RosterDigest, RosterError, RpcRefusal, ServerPin, ShareBound, SpkiDer, SubmissionError,
@@ -347,12 +347,14 @@ async fn raw_client(port: u16, coordinator: &Certified, cert: &Certified) -> Cli
 }
 
 fn open_request() -> AssociationRequest {
-    AssociationRequest { slot: None }
+    AssociationRequest {
+        slots: ClientSlotRange::ALL,
+    }
 }
 
 fn slot_request(index: u32) -> AssociationRequest {
     AssociationRequest {
-        slot: Some(ClientIndex(index)),
+        slots: ClientIndex(index).into(),
     }
 }
 
@@ -2195,7 +2197,7 @@ async fn pre_registered_admission_binds_only_the_registered_identities() {
         admission_error(second_client.associate_client(slot_request(0)).await),
         AdmissionError::PreRegisteredSlotMismatch {
             registered: ClientIndex(1),
-            requested: ClientIndex(0),
+            requested: ClientIndex(0).into(),
         }
     );
     let admission = second_client
@@ -2327,6 +2329,65 @@ async fn open_admission_binds_disjoint_ranges_first_come_first_served() {
 }
 
 #[tokio::test]
+async fn a_slot_range_binds_its_lowest_free_slot_and_no_other() {
+    let execution_id = execution(0x9c);
+    let harness = Harness::start(open_registration(
+        execution_id,
+        vec![slot(0, 1), slot(1, 0), slot(1, 1), slot(0, 1)],
+    ))
+    .await;
+    let slots = |first, last| ClientSlotRange {
+        first: ClientIndex(first),
+        last: ClientIndex(last),
+    };
+    let certs = (0..4).map(|_| client_cert()).collect::<Vec<_>>();
+    let mut clients = Vec::new();
+    for cert in &certs {
+        clients.push(harness.client(cert).await);
+    }
+
+    for (client, range, expected) in [(0, slots(1, 2), 1), (1, slots(1, 2), 2)] {
+        // Asking again gives the same slot.
+        for _ in 0..2 {
+            let admission = clients[client]
+                .associate_client(AssociationRequest { slots: range })
+                .await
+                .unwrap();
+            assert_eq!(admission.client_index, ClientIndex(expected));
+        }
+    }
+    assert_eq!(
+        admission_error(
+            clients[2]
+                .associate_client(AssociationRequest { slots: slots(1, 2) })
+                .await
+        ),
+        AdmissionError::SlotRangeTaken {
+            execution_id,
+            requested: slots(1, 2)
+        },
+        "slots 0 and 3 are free, but outside the range"
+    );
+    assert_eq!(
+        admission_error(
+            clients[2]
+                .associate_client(AssociationRequest { slots: slots(4, 9) })
+                .await
+        ),
+        AdmissionError::SlotOutOfRange {
+            execution_id,
+            requested: ClientIndex(4),
+            slots: 4
+        }
+    );
+    let past_the_end = clients[3]
+        .associate_client(AssociationRequest { slots: slots(2, 9) })
+        .await
+        .unwrap();
+    assert_eq!(past_the_end.client_index, ClientIndex(3));
+}
+
+#[tokio::test]
 async fn open_admission_refuses_association_past_capacity() {
     let execution_id = execution(0x87);
     let harness = Harness::start(open_registration(execution_id, vec![slot(1, 1)])).await;
@@ -2335,9 +2396,9 @@ async fn open_admission_refuses_association_past_capacity() {
     let mut second = harness.client(&client_cert()).await;
     assert_eq!(
         admission_error(second.associate_client(open_request()).await),
-        AdmissionError::CapacityExhausted {
+        AdmissionError::SlotRangeTaken {
             execution_id,
-            capacity: 1
+            requested: ClientSlotRange::ALL
         }
     );
     assert!(second.admission().is_none());
