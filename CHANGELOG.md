@@ -105,7 +105,9 @@ offered. Upgrade coordinators, nodes and clients together.
   (`CoordinatorRPCServerSharedBase::watch_for_retirement_quorum` replaces
   `watch_for_shutdown_request`). An execution with output slots is removed
   `DEFAULT_OUTPUT_RETENTION` (60 s, `with_output_retention`) after unanimous retirement instead
-  of at once.
+  of at once. `OneOffShutdownConfig` gains `output_retention`, `run-coord`'s
+  `--one-off-output-retention-secs` (default 30): how long a one-off coordinator stays up after an
+  execution that finished with client outputs.
 - **Server API.** `OffChainCoordinatorServer::start_coord`, `start_coord_from_cert` and
   `start_coord_one_off` drop the unused `t` parameter, take `RpcServerLimits`, require
   `Internal = CoordinatorRPCServerSharedBase`, refuse a certificate whose key is not the state's

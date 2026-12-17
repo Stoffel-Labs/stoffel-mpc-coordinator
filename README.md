@@ -56,6 +56,8 @@ With `--program`, the client slots come from the program's IO manifest (its `cli
 registers a hash instead, with the slots given as `--client-io <inputs>:<outputs>,…`.
 `--one-off` drains and exits once the retirement quorum of nodes has acknowledged the execution in
 a terminal round; omit it for a standing coordinator.
+`--one-off-output-retention-secs <n>` (default 30) is how long a one-off coordinator stays up after
+the program finished, so that clients that left after submitting can still fetch their outputs.
 
 Client admission is chosen per execution with `--admission`:
 

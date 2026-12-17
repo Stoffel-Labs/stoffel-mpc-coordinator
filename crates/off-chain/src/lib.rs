@@ -71,7 +71,11 @@ pub const DEFAULT_ONE_OFF_SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug)]
 pub struct OneOffShutdownConfig {
     pub execution_id: ExecutionId,
+    /// How long to wait for the remaining acknowledgements.
     pub grace: Duration,
+    /// How long clients can still fetch the outputs of a finished execution. Replaces the
+    /// state's `with_output_retention`.
+    pub output_retention: Duration,
 }
 
 /// How many sealed-but-not-unanimously-acknowledged executions are remembered. A sealed
@@ -3260,6 +3264,18 @@ impl CoordinatorRPCServerSharedBase {
         .await;
     }
 
+    /// Whether `execution_id` finished with outputs a client may still come for.
+    fn has_outputs_to_fetch(&self, execution_id: ExecutionId) -> bool {
+        self.executions.get(&execution_id).is_some_and(|execution| {
+            execution.round == Round::ProgramFinished
+                && execution
+                    .registration
+                    .request
+                    .client_slots
+                    .has_output_slots()
+        })
+    }
+
     /// Resolves once `execution_id` has been removed.
     async fn wait_for_removal(state: Arc<Mutex<Self>>, execution_id: ExecutionId) {
         Self::wait_until(state, move |shared| {
@@ -4923,7 +4939,9 @@ where
     /// Serves exactly `shutdown.execution_id`, then drains and returns. The drain starts once
     /// the execution is absent, or is in a terminal round (`ProgramFinished` or `Aborted`) and
     /// the retirement quorum acknowledged it; it then waits until the execution is removed, or
-    /// `shutdown.grace` has passed, and shuts the listener and its sweeper down.
+    /// `shutdown.grace` has passed, and shuts the listener and its sweeper down. After an
+    /// execution that finished with outputs it waits for `shutdown.output_retention` instead, if
+    /// that is longer.
     pub async fn start_coord_one_off(
         shared: CoordinatorRPCServerSharedBase,
         addr: &str,
@@ -4988,7 +5006,7 @@ where
         browser: Option<crate::browser_rpc::BrowserListener>,
     ) -> Result<(), CoordinatorError> {
         let server = Self::start_listeners(
-            shared,
+            shared.with_output_retention(shutdown.output_retention),
             addr,
             port,
             cert_der,
@@ -5005,8 +5023,17 @@ where
         )
         .await;
 
+        let wait = if state
+            .lock()
+            .await
+            .has_outputs_to_fetch(shutdown.execution_id)
+        {
+            shutdown.grace.max(shutdown.output_retention)
+        } else {
+            shutdown.grace
+        };
         let drained = tokio::time::timeout(
-            shutdown.grace,
+            wait,
             CoordinatorRPCServerSharedBase::wait_for_removal(state.clone(), shutdown.execution_id),
         )
         .await
@@ -5016,10 +5043,11 @@ where
                 .lock()
                 .await
                 .retirement_progress(shutdown.execution_id);
-            eprintln!(
-                "one-off coordinator shutdown grace expired after {:?}: {acknowledged}/{parties} parties acknowledged",
-                shutdown.grace
-            );
+            if acknowledged < parties {
+                eprintln!(
+                    "one-off coordinator shut down after {wait:?}: {acknowledged}/{parties} parties acknowledged"
+                );
+            }
         }
 
         server.shutdown().await;

@@ -1344,6 +1344,7 @@ async fn a_listener_refuses_state_for_a_certificate_it_does_not_serve() {
         OneOffShutdownConfig {
             execution_id,
             grace: Duration::from_millis(10),
+            output_retention: Duration::from_millis(10),
         },
         RpcServerLimits::default(),
     )
@@ -3577,6 +3578,7 @@ async fn a_one_off_coordinator_aborts_at_the_association_deadline_and_drains() {
         OneOffShutdownConfig {
             execution_id,
             grace: Duration::from_secs(10),
+            output_retention: Duration::from_secs(10),
         },
         RpcServerLimits::default(),
     ));
@@ -4141,6 +4143,7 @@ async fn one_off_coordinator_drains_after_the_retirement_quorum_of_a_terminal_ro
         OneOffShutdownConfig {
             execution_id,
             grace: Duration::from_secs(2),
+            output_retention: Duration::from_secs(2),
         },
         RpcServerLimits::default(),
     ));
@@ -4211,6 +4214,7 @@ async fn one_off_coordinator_drains_after_the_retirement_quorum_of_a_terminal_ro
         OneOffShutdownConfig {
             execution_id,
             grace: Duration::from_millis(100),
+            output_retention: Duration::from_millis(100),
         },
         RpcServerLimits::default(),
     ));
@@ -4297,6 +4301,66 @@ async fn unanimous_retirement_keeps_outputs_for_the_retention_window() {
         call_code(CoordinatorRPCBaseClient::obtain_output_shares(&output_raw, execution_id).await),
         16
     );
+}
+
+#[tokio::test]
+async fn a_one_off_coordinator_stays_up_for_its_output_retention() {
+    let (nodes, coordinator, client) = (node_certs(3), server_cert(), client_cert());
+    let execution_id = execution(0xaf);
+    // A program without client outputs leaves nothing to come back for.
+    for (registration, stays) in [
+        (
+            pre_registered(execution_id, vec![slot(0, 1)], &[&client]),
+            true,
+        ),
+        (empty_registration(execution_id), false),
+    ] {
+        let port = free_port();
+        let state = coordinator_state(1, &nodes, &coordinator, registration);
+        let (cert_der, key_der) = cert_parts(&coordinator);
+        let mut server_task =
+            tokio::spawn(HoneyBadgerOffChainCoordinatorServer::start_coord_one_off(
+                state,
+                ADDR,
+                port,
+                cert_der,
+                key_der,
+                OneOffShutdownConfig {
+                    execution_id,
+                    grace: Duration::from_millis(100),
+                    output_retention: Duration::from_secs(2),
+                },
+                RpcServerLimits::default(),
+            ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let coords = connect_all(execution_id, port, &coordinator, &nodes).await;
+        for round in [
+            Round::Preprocessing,
+            Round::MPCExecution,
+            Round::OutputDistribution,
+            Round::ProgramFinished,
+        ] {
+            propose_round(&coords, round).await;
+            coords[0].wait_for_round(round).await.unwrap();
+        }
+        // One node never acknowledges: the outputs stay available all the same.
+        for coord in &coords[..2] {
+            coord.retire_execution().await.unwrap();
+        }
+        let closed = tokio::time::timeout(Duration::from_secs(1), &mut server_task).await;
+        assert_eq!(closed.is_err(), stays);
+        if stays {
+            let raw = raw_client(port, &coordinator, &client).await;
+            CoordinatorRPCBaseClient::obtain_output_shares(&raw, execution_id)
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), server_task)
+                .await
+                .expect("the coordinator must exit after its output retention")
+                .unwrap()
+                .unwrap();
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

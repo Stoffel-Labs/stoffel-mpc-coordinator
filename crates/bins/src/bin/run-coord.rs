@@ -50,6 +50,15 @@ struct Args {
     #[arg(long, default_value_t = DEFAULT_ONE_OFF_SHUTDOWN_GRACE.as_secs())]
     one_off_shutdown_grace_secs: u64,
 
+    /// How long a one-off coordinator stays up after its program finished, so that clients can
+    /// still fetch their outputs. It exits earlier if the program has no client outputs.
+    #[arg(
+        long,
+        requires = "one_off",
+        default_value_t = DEFAULT_ONE_OFF_SHUTDOWN_GRACE.as_secs()
+    )]
+    one_off_output_retention_secs: u64,
+
     /// The function the nodes call in the registered program.
     #[arg(long, default_value = "main")]
     entry: String,
@@ -561,6 +570,9 @@ async fn run(args: Args) -> Result<(), RunCoordError> {
             OneOffShutdownConfig {
                 execution_id,
                 grace: std::time::Duration::from_secs(args.one_off_shutdown_grace_secs),
+                output_retention: std::time::Duration::from_secs(
+                    args.one_off_output_retention_secs,
+                ),
             },
             limits,
             client_identity,
@@ -916,6 +928,7 @@ mod tests {
         let one_off = pre_registered(true);
         assert!(!standing.one_off);
         assert!(one_off.one_off);
+        assert_eq!(one_off.one_off_output_retention_secs, 30);
         let (roster, _, standing_request) = request_from_args(&standing, now).unwrap();
         let (_, _, one_off_request) = request_from_args(&one_off, now).unwrap();
         assert_eq!(standing_request, one_off_request);
