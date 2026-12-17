@@ -1648,6 +1648,11 @@ pub trait CoordinatorRPCBase {
         request: AssociationRequest,
     ) -> RpcResult<ClientAdmission>;
 
+    /// The slot the caller already holds; `NotAdmitted` if none. Unlike `associate_client`, it
+    /// never binds one.
+    #[method(name = "get_client_admission")]
+    async fn get_client_admission(&self, execution_id: ExecutionId) -> RpcResult<ClientAdmission>;
+
     /// The frozen admission set, for nodes only.
     #[method(name = "get_client_admissions")]
     async fn get_client_admissions(
@@ -4094,6 +4099,16 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
         Ok(admission)
     }
 
+    async fn get_client_admission(&self, execution_id: ExecutionId) -> RpcResult<ClientAdmission> {
+        let shared = self.d.lock().await;
+        let execution = shared.live_execution(execution_id)?;
+        execution
+            .admissions
+            .slot_of(&self.id)
+            .map(|slot| slot.admission.clone())
+            .ok_or_else(|| admission_refusal(AdmissionError::NotAdmitted { execution_id }))
+    }
+
     async fn get_client_admissions(
         &self,
         execution_id: ExecutionId,
@@ -5238,6 +5253,19 @@ impl<F: FftField, S: ShareBound<F>> OffChainCoordinatorClient<F, S> {
         }
         let admission =
             CoordinatorRPCBaseClient::associate_client(self.rpc(), self.execution_id, request)
+                .await
+                .map_err(|error| self.decode(error))?;
+        self.admission = Some((admission.clone(), summary.registration_nonce));
+        Ok(admission)
+    }
+
+    /// Asks which slot this client already holds, and stores the admission as
+    /// `associate_client` does, without ever binding a slot. For a client that comes back for
+    /// its outputs.
+    pub async fn load_client_admission(&mut self) -> Result<ClientAdmission, CoordinatorError> {
+        let summary = self.get_execution_summary().await?;
+        let admission =
+            CoordinatorRPCBaseClient::get_client_admission(self.rpc(), self.execution_id)
                 .await
                 .map_err(|error| self.decode(error))?;
         self.admission = Some((admission.clone(), summary.registration_nonce));

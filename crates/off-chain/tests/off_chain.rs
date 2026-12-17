@@ -2455,6 +2455,47 @@ async fn associate_client_is_idempotent_for_an_identical_request_and_refuses_a_d
 }
 
 #[tokio::test]
+async fn a_returning_client_learns_its_slot_and_a_stranger_gets_none() {
+    let execution_id = execution(0x8b);
+    let harness = Harness::start(open_registration(
+        execution_id,
+        vec![slot(0, 1), slot(0, 1)],
+    ))
+    .await;
+    let cert = client_cert();
+    let admission = harness
+        .client(&cert)
+        .await
+        .associate_client(open_request())
+        .await
+        .unwrap();
+    let mut returning = harness.client(&cert).await;
+    assert_eq!(returning.load_client_admission().await.unwrap(), admission);
+    assert_eq!(returning.admission(), Some(&admission));
+
+    // Asking binds nothing, so the second slot stays free for somebody who joins.
+    let mut stranger = harness.client(&client_cert()).await;
+    assert_eq!(
+        admission_error(stranger.load_client_admission().await),
+        AdmissionError::NotAdmitted { execution_id }
+    );
+    let joined = harness
+        .client(&client_cert())
+        .await
+        .associate_client(slot_request(1))
+        .await
+        .unwrap();
+    assert_eq!(joined.client_index, ClientIndex(1));
+
+    // A pre-registered client holds its slot from the start.
+    let cert = client_cert();
+    let harness = Harness::start(pre_registered(execution(0x8c), vec![slot(0, 1)], &[&cert])).await;
+    let mut registered = harness.client(&cert).await;
+    let admission = registered.load_client_admission().await.unwrap();
+    assert_eq!(admission.client_index, ClientIndex(0));
+}
+
+#[tokio::test]
 async fn association_closes_when_input_collection_begins() {
     let execution_id = execution(0x89);
     let harness = Harness::start(open_registration(execution_id, vec![slot(1, 0)])).await;
