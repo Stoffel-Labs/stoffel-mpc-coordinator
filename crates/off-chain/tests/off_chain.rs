@@ -5271,6 +5271,65 @@ async fn a_coordinator_with_no_operator_accepts_no_submission() {
     );
 }
 
+#[test]
+fn scratch_requests_keep_the_existing_wire_format() {
+    let scratch = empty_request();
+    let json = serde_json::to_value(&scratch).unwrap();
+    assert!(json.get("storage").is_none());
+    assert_eq!(
+        serde_json::from_value::<ExecutionRequest>(json).unwrap(),
+        scratch
+    );
+}
+
+#[tokio::test]
+async fn refused_durable_admissions_leave_no_catalog_entries() {
+    use stoffel_mpc_coordinator_off_chain::DurableStorage;
+
+    stoffel_mpc_coordinator_shared::setup_test();
+    let directory = tempfile::tempdir().unwrap();
+    let nodes = node_certs(4);
+    let coordinator = server_cert();
+    let operator = client_cert();
+    let port = free_port();
+    let storage = DurableStorage {
+        tenant_id: [7; 32],
+        storage_instance_id: None,
+    };
+    let mut state =
+        CoordinatorRPCServerSharedBase::new(roster_of(1, &nodes), spki_of(&coordinator))
+            .with_operators(vec![caller_identity(operator.cert.der()).unwrap()]);
+    let mut request = empty_request();
+    request.storage = Some(storage);
+    assert!(matches!(
+        state.register_execution(request.clone()),
+        Err(CoordinatorError::StorageCatalog(_))
+    ));
+    let state = state
+        .with_storage_catalog(directory.path().join("storage.redb"))
+        .unwrap();
+    let _server = start_coordinator(state, port, &coordinator).await;
+    let link = client_link(&operator, port, &coordinator).await;
+    let mut open = open_registration(execution(7), vec![slot(1, 0)]).request;
+    open.storage = Some(storage);
+    assert!(link.submit_execution(open).await.is_err());
+    for bad in [
+        DurableStorage {
+            tenant_id: [0; 32],
+            ..storage
+        },
+        DurableStorage {
+            storage_instance_id: Some([0; 32]),
+            ..storage
+        },
+    ] {
+        request.storage = Some(bad);
+        assert!(link.submit_execution(request.clone()).await.is_err());
+    }
+    link.submit_execution(empty_request()).await.unwrap();
+    assert!(link.list_storage_scopes(None).await.unwrap().is_empty());
+}
+
 #[tokio::test]
 async fn durable_storage_catalog_is_operator_only_and_publishes_the_scope() {
     use stoffel_mpc_coordinator_off_chain::{DurableStorage, StorageScope};

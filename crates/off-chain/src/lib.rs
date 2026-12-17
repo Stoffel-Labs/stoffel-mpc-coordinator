@@ -275,6 +275,10 @@ impl std::fmt::Display for CoordinatorIncarnation {
 /// unfinished work, which the coordinator keeps alive for it. Only an execution the subscriber
 /// itself acknowledged, or one the coordinator aborted or forgot, is left out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Prepare is consumed by value by existing nodes. The backlog stores serialized notices, so boxing would break callers without shrinking the backlog."
+)]
 pub enum ExecutionNotice {
     /// Run this execution. Sent once per execution per subscription.
     Prepare(PublishedExecution),

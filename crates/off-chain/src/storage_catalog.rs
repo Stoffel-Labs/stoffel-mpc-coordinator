@@ -119,6 +119,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn page_cursor_excludes_the_last_returned_scope() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = StorageCatalog::open(&directory.path().join("catalog.redb")).unwrap();
+        let mut expected = Vec::new();
+        for index in 1..=STORAGE_SCOPE_PAGE_SIZE + 1 {
+            let mut hash = [0; 32];
+            hash[..4].copy_from_slice(&(index as u32).to_be_bytes());
+            let scope = StorageScope {
+                program_hash: hash,
+                storage: DurableStorage {
+                    tenant_id: [1; 32],
+                    storage_instance_id: None,
+                },
+            };
+            catalog.record(scope).unwrap();
+            expected.push(scope);
+        }
+        let first = catalog.list(None).unwrap();
+        assert_eq!(first, expected[..STORAGE_SCOPE_PAGE_SIZE]);
+        let next = catalog.list(first.last().copied()).unwrap();
+        assert_eq!(next, expected[STORAGE_SCOPE_PAGE_SIZE..]);
+        assert!(catalog.list(next.last().copied()).unwrap().is_empty());
+    }
+
+    #[test]
     fn catalog_reopens_shared_and_instance_scopes() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("storage.redb");
