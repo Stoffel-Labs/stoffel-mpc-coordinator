@@ -6,7 +6,7 @@ use jsonrpsee::core::RpcResult;
 use jsonrpsee::rpc_params;
 use jsonrpsee::RpcModule;
 use std::collections::HashSet;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
 use std::time::Duration;
 use stoffel_mpc_coordinator_off_chain::node_rpc::{
@@ -21,9 +21,9 @@ use stoffel_mpc_coordinator_off_chain::{
     admitted_reservations, AssignedMaskReservation, CoordinatorIncarnation, CoordinatorLink,
     CoordinatorRPCBaseClient, CoordinatorRPCServerSharedBase, DeliveryHooks, Event,
     ExecutionNotice, ExecutionRegistration, ExecutionRequest, ExecutionSummary,
-    OneOffShutdownConfig, PausePoint, PublishedExecution, SealedOutput, SealedOutputShares,
-    WireBytes, DEFAULT_MAX_CONCURRENT_EXECUTIONS, DEFAULT_MAX_ENDED_EXECUTIONS, ROSTER_READ_BURST,
-    SUMMARY_READ_BURST,
+    OneOffShutdownConfig, OptionalClients, PausePoint, PublishedExecution, SealedOutput,
+    SealedOutputShares, WireBytes, DEFAULT_MAX_CONCURRENT_EXECUTIONS, DEFAULT_MAX_ENDED_EXECUTIONS,
+    ROSTER_READ_BURST, SUMMARY_READ_BURST,
 };
 use stoffel_mpc_coordinator_shared::rpc::{caller_identity, RPCServerConnection, RpcServerLimits};
 use stoffel_mpc_coordinator_shared::self_signed_certs::{client_cert, server_cert, setup_client};
@@ -32,11 +32,12 @@ use stoffel_mpc_coordinator_shared::NodeRPCError;
 use stoffel_mpc_coordinator_shared::{
     masked_inputs_signing_bytes, sealed_output_signing_bytes, sign_with_pkcs8, AbortReason,
     AdmissionError, AdmissionPolicy, AdmissionPolicyKind, AssociationRequest, ClientAdmission,
-    ClientIndex, ClientSlotRange, ClientSlotSpec, ClientSlotTable, Coordinator, CoordinatorError,
-    ExecutionDeadlines, ExecutionOutcome, InputRange, KeyAlgorithm, NodeCertificateDer, NodeRoster,
-    NodeRosterWire, OutputRights, PreRegisteredClient, RegistrationError, RegistrationNonce,
-    RosterDigest, RosterError, RpcRefusal, ServerPin, ShareBound, SpkiDer, SubmissionError,
-    UnixSeconds, MAX_MASKED_INPUT_BYTES, MAX_SEALED_OUTPUT_BYTES,
+    ClientIndex, ClientPool, ClientSlotRange, ClientSlotSpec, ClientSlotTable, Coordinator,
+    CoordinatorError, ExecutionDeadlines, ExecutionOutcome, InputRange, KeyAlgorithm,
+    NodeCertificateDer, NodeRoster, NodeRosterWire, OutputRights, PreRegisteredClient,
+    RegistrationError, RegistrationNonce, RosterDigest, RosterError, RpcRefusal, ServerPin,
+    ShareBound, SpkiDer, SubmissionError, UnixSeconds, MAX_MASKED_INPUT_BYTES,
+    MAX_SEALED_OUTPUT_BYTES,
 };
 use stoffel_mpc_coordinator_shared::{ExecutionId, Round};
 use stoffelmpc_mpc::common::SecretSharingScheme;
@@ -150,6 +151,7 @@ fn request(
     ExecutionRequest {
         program_hash: [1; 32],
         storage: None,
+        optional_clients: None,
         entry: "main".to_string(),
         client_slots: ClientSlotTable::new(slots),
         admission,
@@ -219,6 +221,7 @@ fn in_slot_order(identities: Vec<Vec<u8>>) -> Vec<PreRegisteredClient> {
         .into_iter()
         .enumerate()
         .map(|(slot, identity)| PreRegisteredClient {
+            pool: Default::default(),
             identity,
             client_slot: ClientIndex(slot as u32),
         })
@@ -349,12 +352,14 @@ async fn raw_client(port: u16, coordinator: &Certified, cert: &Certified) -> Cli
 
 fn open_request() -> AssociationRequest {
     AssociationRequest {
+        pool: Default::default(),
         slots: ClientSlotRange::ALL,
     }
 }
 
 fn slot_request(index: u32) -> AssociationRequest {
     AssociationRequest {
+        pool: Default::default(),
         slots: ClientIndex(index).into(),
     }
 }
@@ -2180,6 +2185,7 @@ async fn pre_registered_admission_binds_only_the_registered_identities() {
     assert_eq!(
         admission,
         ClientAdmission {
+            pool: Default::default(),
             execution_id,
             client_index: ClientIndex(0),
             input_range: Some(range(0, 2)),
@@ -2237,10 +2243,12 @@ async fn a_pre_registered_client_owns_the_slot_it_names_not_its_position() {
         AdmissionPolicy::PreRegistered {
             clients: vec![
                 PreRegisteredClient {
+                    pool: Default::default(),
                     identity: identity_of(&first),
                     client_slot: ClientIndex(1),
                 },
                 PreRegisteredClient {
+                    pool: Default::default(),
                     identity: identity_of(&second),
                     client_slot: ClientIndex(0),
                 },
@@ -2254,6 +2262,7 @@ async fn a_pre_registered_client_owns_the_slot_it_names_not_its_position() {
     assert_eq!(
         first_client.associate_client(open_request()).await.unwrap(),
         ClientAdmission {
+            pool: Default::default(),
             execution_id,
             client_index: ClientIndex(1),
             input_range: Some(range(2, 1)),
@@ -2268,6 +2277,7 @@ async fn a_pre_registered_client_owns_the_slot_it_names_not_its_position() {
             .await
             .unwrap(),
         ClientAdmission {
+            pool: Default::default(),
             execution_id,
             client_index: ClientIndex(0),
             input_range: Some(range(0, 2)),
@@ -2352,7 +2362,10 @@ async fn a_slot_range_binds_its_lowest_free_slot_and_no_other() {
         // Asking again gives the same slot.
         for _ in 0..2 {
             let admission = clients[client]
-                .associate_client(AssociationRequest { slots: range })
+                .associate_client(AssociationRequest {
+                    pool: Default::default(),
+                    slots: range,
+                })
                 .await
                 .unwrap();
             assert_eq!(admission.client_index, ClientIndex(expected));
@@ -2361,7 +2374,10 @@ async fn a_slot_range_binds_its_lowest_free_slot_and_no_other() {
     assert_eq!(
         admission_error(
             clients[2]
-                .associate_client(AssociationRequest { slots: slots(1, 2) })
+                .associate_client(AssociationRequest {
+                    pool: Default::default(),
+                    slots: slots(1, 2)
+                })
                 .await
         ),
         AdmissionError::SlotRangeTaken {
@@ -2373,7 +2389,10 @@ async fn a_slot_range_binds_its_lowest_free_slot_and_no_other() {
     assert_eq!(
         admission_error(
             clients[2]
-                .associate_client(AssociationRequest { slots: slots(4, 9) })
+                .associate_client(AssociationRequest {
+                    pool: Default::default(),
+                    slots: slots(4, 9)
+                })
                 .await
         ),
         AdmissionError::SlotOutOfRange {
@@ -2383,7 +2402,10 @@ async fn a_slot_range_binds_its_lowest_free_slot_and_no_other() {
         }
     );
     let past_the_end = clients[3]
-        .associate_client(AssociationRequest { slots: slots(2, 9) })
+        .associate_client(AssociationRequest {
+            pool: Default::default(),
+            slots: slots(2, 9),
+        })
         .await
         .unwrap();
     assert_eq!(past_the_end.client_index, ClientIndex(3));
@@ -3219,6 +3241,7 @@ async fn a_client_reconstructs_despite_a_relabelled_or_corrupted_node_share() {
         sealed_item(1, 1, &serialized(1)),
     ];
     let admission = ClientAdmission {
+        pool: Default::default(),
         execution_id,
         client_index: slot0,
         input_range: None,
@@ -3234,6 +3257,7 @@ async fn a_client_reconstructs_despite_a_relabelled_or_corrupted_node_share() {
             admission: AdmissionPolicyKind::Open,
             deadlines: deadlines_in(600, 1200),
             round: Round::OutputDistribution,
+            optional_clients: None,
         },
         admission: admission.clone(),
         items,
@@ -3442,6 +3466,207 @@ async fn round_skips_require_an_empty_slot_table() {
         .wait_for_round(Round::ProgramFinished)
         .await
         .unwrap();
+}
+
+/// One required slot (one input, one output) and a pool of `optional` optional slots of one
+/// input each, open to anyone, with a window of `window` seconds.
+fn with_optional_clients(
+    execution_id: ExecutionId,
+    optional: u32,
+    window: u32,
+) -> ExecutionRegistration {
+    let mut registration = open_registration(execution_id, vec![slot(1, 1)]);
+    registration.request.optional_clients = Some(optional_clients(optional, 1, window));
+    registration
+}
+
+fn optional_clients(count: u32, input_count: u32, window: u32) -> OptionalClients {
+    OptionalClients {
+        count: NonZeroU32::new(count).unwrap(),
+        input_count: NonZeroU32::new(input_count).unwrap(),
+        window_seconds: NonZeroU32::new(window).unwrap(),
+    }
+}
+
+/// Asks for the free optional slots from `first` to `last`, numbered within the optional pool.
+fn optional_request(first: u32, last: u32) -> AssociationRequest {
+    AssociationRequest {
+        slots: ClientSlotRange {
+            first: ClientIndex(first),
+            last: ClientIndex(last),
+        },
+        pool: ClientPool::Optional,
+    }
+}
+
+#[test]
+fn optional_slots_are_a_pool_of_their_own() {
+    let mut registration = open_registration(execution(0xa0), vec![slot(1, 0), slot(0, 2)]);
+    registration.request.optional_clients = Some(optional_clients(3, 2, 10));
+    registration.validate(UnixSeconds::now()).unwrap();
+    let request = &registration.request;
+    // The inputs are laid out required slots first.
+    let table = request.slot_table();
+    assert_eq!(table.capacity(), 5);
+    assert_eq!(table.n_inputs(), 1 + 3 * 2);
+    assert_eq!(
+        request.table_index(ClientPool::Optional, ClientIndex(0)),
+        Some(ClientIndex(2))
+    );
+    assert_eq!(
+        request.table_index(ClientPool::Optional, ClientIndex(3)),
+        None
+    );
+    assert_eq!(
+        request.pool_index(ClientIndex(4)),
+        (ClientPool::Optional, ClientIndex(2))
+    );
+    assert_eq!(
+        request.pool_index(ClientIndex(1)),
+        (ClientPool::Required, ClientIndex(1))
+    );
+
+    // Every slot may be optional.
+    let mut all_optional = empty_registration(execution(0xa1));
+    all_optional.request.admission = AdmissionPolicy::Open;
+    all_optional.request.deadlines = deadlines_in(600, 1200);
+    all_optional.request.optional_clients = Some(optional_clients(5, 1, 10));
+    all_optional.validate(UnixSeconds::now()).unwrap();
+
+    // Pre-registered clients name the slots of both pools, each exactly once.
+    let pre_registered = |clients: Vec<(ClientPool, u32)>| {
+        let mut registration = empty_registration(execution(0xa2));
+        registration.request.client_slots = ClientSlotTable::new(vec![slot(1, 0)]);
+        registration.request.optional_clients = Some(optional_clients(2, 1, 10));
+        registration.request.admission = AdmissionPolicy::PreRegistered {
+            clients: clients
+                .into_iter()
+                .map(|(pool, slot)| PreRegisteredClient {
+                    identity: identity_of(&client_cert()),
+                    client_slot: ClientIndex(slot),
+                    pool,
+                })
+                .collect(),
+        };
+        registration.validate(UnixSeconds::now())
+    };
+    use ClientPool::{Optional, Required};
+    pre_registered(vec![(Required, 0), (Optional, 0), (Optional, 1)]).unwrap();
+    assert_eq!(
+        pre_registered(vec![(Required, 0), (Optional, 0), (Optional, 0)]),
+        Err(RegistrationError::DuplicatePreRegisteredSlot {
+            client_slot: ClientIndex(0)
+        })
+    );
+    assert_eq!(
+        pre_registered(vec![(Required, 0), (Optional, 0), (Optional, 2)]),
+        Err(RegistrationError::PreRegisteredSlotOutOfRange {
+            client_slot: ClientIndex(2),
+            slots: 2
+        })
+    );
+}
+
+#[tokio::test]
+async fn input_collection_takes_the_optional_clients_that_connected_in_their_window() {
+    let harness = Harness::start(with_optional_clients(execution(0xa4), 3, 2)).await;
+    harness.advance(Round::Preprocessing).await;
+    let required_cert = client_cert();
+    let mut required = harness.client(&required_cert).await;
+    required.associate_client(slot_request(0)).await.unwrap();
+    harness.advance(Round::InputMaskReservation).await;
+
+    // Optional slot 0 connects; slot 1 only binds; slot 2 stays free.
+    let mut connected = harness.client(&client_cert()).await;
+    let admission = connected
+        .associate_client(optional_request(0, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        (admission.pool, admission.client_index),
+        (ClientPool::Optional, ClientIndex(0))
+    );
+    // Optional inputs come after the required one.
+    assert_eq!(admission.input_range.unwrap().start, 1);
+    connected.reserve_mask_indices(&[1]).await.unwrap();
+    let mut bound_only = harness.client(&client_cert()).await;
+    let admission = bound_only
+        .associate_client(optional_request(0, 2))
+        .await
+        .unwrap();
+    assert_eq!(admission.client_index, ClientIndex(1));
+
+    // The required client has not reserved yet, and the window is open: InputCollection waits.
+    propose_round(&harness.coords, Round::InputCollection).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.round().await, Some(Round::InputMaskReservation));
+    required.reserve_mask_indices(&[0]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.round().await, Some(Round::InputMaskReservation));
+
+    // The window closes: InputCollection applies with the clients that connected.
+    harness.coords[0]
+        .wait_for_round(Round::InputCollection)
+        .await
+        .unwrap();
+    let mut node = harness.client(&harness.nodes[0]).await;
+    let frozen = node.get_client_admissions().await.unwrap();
+    let slots = frozen
+        .records
+        .iter()
+        .map(|record| (record.pool, record.client_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        slots,
+        vec![
+            (ClientPool::Required, ClientIndex(0)),
+            (ClientPool::Optional, ClientIndex(0))
+        ]
+    );
+
+    // Clients that did not connect in time are refused.
+    assert!(bound_only.reserve_mask_indices(&[2]).await.is_err());
+    let mut late = harness.client(&client_cert()).await;
+    assert!(late.associate_client(optional_request(2, 2)).await.is_err());
+}
+
+#[tokio::test]
+async fn input_collection_starts_early_once_every_optional_client_connected() {
+    let harness = Harness::start(with_optional_clients(execution(0xa5), 2, 600)).await;
+    harness.advance(Round::Preprocessing).await;
+    harness.advance(Round::InputMaskReservation).await;
+    let mut required = harness.client(&client_cert()).await;
+    required.associate_client(slot_request(0)).await.unwrap();
+    required.reserve_mask_indices(&[0]).await.unwrap();
+    for index in 0..2u32 {
+        let mut client = harness.client(&client_cert()).await;
+        client
+            .associate_client(optional_request(0, 1))
+            .await
+            .unwrap();
+        client
+            .reserve_mask_indices(&[1 + u64::from(index)])
+            .await
+            .unwrap();
+    }
+    harness.advance(Round::InputCollection).await;
+}
+
+#[tokio::test]
+async fn an_optional_slot_is_refused_once_the_window_closed() {
+    let harness = Harness::start(with_optional_clients(execution(0xa6), 1, 1)).await;
+    harness.advance(Round::Preprocessing).await;
+    harness.advance(Round::InputMaskReservation).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let mut late = harness.client(&client_cert()).await;
+    assert!(matches!(
+        admission_error(late.associate_client(optional_request(0, 0)).await),
+        AdmissionError::OptionalWindowClosed { .. }
+    ));
+    // The required pool is separate: its slot 0 is still open.
+    let mut required = harness.client(&client_cert()).await;
+    let admission = required.associate_client(slot_request(0)).await.unwrap();
+    assert_eq!(admission.pool, ClientPool::Required);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -4798,6 +5023,7 @@ async fn open_admission_end_to_end_with_a_client_minted_at_test_time() {
     assert_eq!(
         admission,
         ClientAdmission {
+            pool: Default::default(),
             execution_id,
             client_index: ClientIndex(0),
             input_range: Some(range(0, 1)),

@@ -53,10 +53,11 @@ use thiserror::Error;
 pub use admission::{
     program_hash_of, AbortReason, AdmissionError, AdmissionPolicy, AdmissionPolicyKind,
     AssociationRequest, ClientAdmission, ClientAdmissionRecord, ClientAdmissionSet, ClientIndex,
-    ClientSlotRange, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines, ExecutionOutcome,
-    InputRange, OutputRights, PreRegisteredClient, RegistrationError, RegistrationNonce,
-    SubmissionError, UnixSeconds, MAX_CLIENT_SLOTS, MAX_ENTRY_NAME_BYTES, MAX_INPUTS,
-    MAX_INPUTS_PER_SLOT, MAX_MASKED_INPUT_BYTES, MAX_OUTPUTS_PER_SLOT, MAX_SEALED_OUTPUT_BYTES,
+    ClientPool, ClientSlotRange, ClientSlotSpec, ClientSlotTable, ExecutionDeadlines,
+    ExecutionOutcome, InputRange, OutputRights, PreRegisteredClient, RegistrationError,
+    RegistrationNonce, SubmissionError, UnixSeconds, MAX_CLIENT_SLOTS, MAX_ENTRY_NAME_BYTES,
+    MAX_INPUTS, MAX_INPUTS_PER_SLOT, MAX_MASKED_INPUT_BYTES, MAX_OUTPUTS_PER_SLOT,
+    MAX_SEALED_OUTPUT_BYTES,
 };
 pub use pin::{KeyAlgorithm, PinError, RosterKeys, ServerPin, SpkiDer};
 pub use roster::{

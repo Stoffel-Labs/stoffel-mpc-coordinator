@@ -57,7 +57,7 @@ use std::{
 };
 use stoffel_mpc_coordinator_shared::{
     rpc::{RPCServerHandle, RpcServerLimits},
-    AdmissionPolicy, AssociationRequest, ClientAdmission, ClientIndex, ClientSlotRange,
+    AdmissionPolicy, AssociationRequest, ClientAdmission, ClientIndex, ClientPool, ClientSlotRange,
     CoordinatorError, ExecutionId, OutputRights, RegistrationNonce,
 };
 use tokio::sync::Mutex;
@@ -894,6 +894,7 @@ pub(crate) fn coordinator_browser_methods(
                     // The passkey's registration fixes the slot.
                     AssociationRequest {
                         slots: ClientSlotRange::ALL,
+                        pool: ClientPool::Required,
                     },
                 )
                 .await?;
@@ -946,7 +947,10 @@ pub(crate) fn coordinator_browser_methods(
                         identity.clone(),
                     ),
                     call.execution_id,
-                    AssociationRequest { slots },
+                    AssociationRequest {
+                        slots,
+                        pool: ClientPool::Required,
+                    },
                 )
                 .await?;
                 let session_token = state
@@ -2336,6 +2340,7 @@ mod tests {
                 execution_id(),
                 ExecutionRequest {
                     storage: None,
+                    optional_clients: None,
                     program_hash: [1; 32],
                     entry: "main".to_string(),
                     client_slots: ClientSlotTable::new(slots),
@@ -2358,6 +2363,7 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(slot, identity)| PreRegisteredClient {
+                    pool: Default::default(),
                     identity: identity.clone(),
                     client_slot: ClientIndex(slot as u32),
                 })

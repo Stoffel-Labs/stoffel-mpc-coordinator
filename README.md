@@ -57,6 +57,20 @@ instance before publishing the execution. The authenticated operators can read
 the catalog through the paginated `list_storage_scopes` RPC. Values and secret
 shares remain in each party's local storage.
 
+Besides its required `client_slots`, an execution request may have a pool of
+optional client slots, `optional_clients` (`count`, `input_count` and
+`window_seconds`). The two pools are numbered separately, each from 0: a client
+associates with `pool: Optional` and a range of optional slots, a pre-registered
+client names its pool next to its slot, and admissions and admission records
+carry the pool. Optional slots take `input_count` inputs each and receive no
+outputs; their inputs come after the required slots' inputs. An optional client
+connects by binding an optional slot and reserving its input masks; the window
+opens when the execution enters `InputMaskReservation`. `InputCollection` waits
+until every required client has reserved and the window has closed, or every
+optional slot has connected. The admission set frozen then names only the
+optional clients that connected, and those must submit like required clients.
+Optional slots are refused once the window has closed.
+
 With `--program`, the client slots come from the program's IO manifest (its `client_slot`s must be
 `0..k`), and the registration hash is `program_hash_of` the program bytes; `--hash <64-hex>`
 registers a hash instead, with the slots given as `--client-io <inputs>:<outputs>,…`.

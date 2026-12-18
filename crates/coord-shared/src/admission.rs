@@ -58,6 +58,34 @@ impl fmt::Display for ClientIndex {
     }
 }
 
+/// The pool a client slot belongs to. Required and optional clients are numbered separately,
+/// each from 0: required slot `k` is the program's `ClientStore` client `k`, and the optional
+/// slots are the pool `OptionalClientStore` reads the clients that took part from.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
+pub enum ClientPool {
+    #[default]
+    Required,
+    Optional,
+}
+
+impl ClientPool {
+    /// Whether this is the default pool, which is left out of the wire form.
+    pub fn is_required(&self) -> bool {
+        *self == Self::Required
+    }
+}
+
+impl fmt::Display for ClientPool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Required => "required",
+            Self::Optional => "optional",
+        })
+    }
+}
+
 /// Seconds since the Unix epoch, on the coordinator's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -285,7 +313,10 @@ pub enum OutputRights {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PreRegisteredClient {
     pub identity: ClientIdentity,
+    /// The slot within `pool`.
     pub client_slot: ClientIndex,
+    #[serde(default, skip_serializing_if = "ClientPool::is_required")]
+    pub pool: ClientPool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -317,35 +348,56 @@ impl AdmissionPolicy {
     /// The policy rows of the registration table, in table order: the `PreRegistered` rows.
     /// `slots` must already have passed `check_bounds`.
     pub fn check(&self, slots: &ClientSlotTable) -> Result<(), RegistrationError> {
+        self.check_pools(slots, 0)
+    }
+
+    /// [`Self::check`] for a registration with `optional` optional slots besides the required
+    /// `slots`. Every slot of both pools is named exactly once.
+    pub fn check_pools(
+        &self,
+        slots: &ClientSlotTable,
+        optional: u32,
+    ) -> Result<(), RegistrationError> {
         match self {
             Self::PreRegistered { clients } => {
-                if clients.len() != slots.slots().len() {
+                let total = slots.slots().len() as u64 + u64::from(optional);
+                if clients.len() as u64 != total {
                     return Err(RegistrationError::PreRegisteredCountMismatch {
-                        slots: slots.slots().len() as u64,
+                        slots: total,
                         clients: clients.len() as u64,
                     });
                 }
-                // The slots the clients name must be the table's slots, each exactly once: with
+                let pool_size = |pool| match pool {
+                    ClientPool::Required => slots.capacity(),
+                    ClientPool::Optional => optional,
+                };
+                // The slots the clients name must be the pools' slots, each exactly once: with
                 // the count already equal, no gap can hide behind a duplicate.
                 let mut claimed = HashSet::with_capacity(clients.len());
                 for client in clients {
-                    if client.client_slot.0 >= slots.capacity() {
+                    if client.client_slot.0 >= pool_size(client.pool) {
                         return Err(RegistrationError::PreRegisteredSlotOutOfRange {
                             client_slot: client.client_slot,
-                            slots: slots.slots().len() as u64,
+                            slots: pool_size(client.pool).into(),
                         });
                     }
-                    if !claimed.insert(client.client_slot) {
+                    if !claimed.insert((client.pool, client.client_slot)) {
                         return Err(RegistrationError::DuplicatePreRegisteredSlot {
                             client_slot: client.client_slot,
                         });
                     }
                 }
                 for client in clients {
-                    let slot = slots.slots()[client.client_slot.0 as usize];
+                    // Optional slots receive no outputs.
+                    let output_count = match client.pool {
+                        ClientPool::Required => {
+                            slots.slots()[client.client_slot.0 as usize].output_count
+                        }
+                        ClientPool::Optional => 0,
+                    };
                     let supported = match KeyAlgorithm::of_client_identity(&client.identity) {
                         Some(KeyAlgorithm::EcdsaP256) => true,
-                        Some(KeyAlgorithm::Ed25519) => slot.output_count == 0,
+                        Some(KeyAlgorithm::Ed25519) => output_count == 0,
                         None => false,
                     };
                     if !supported {
@@ -400,6 +452,9 @@ pub struct AssociationRequest {
     /// Under `Open`, the lowest-numbered free slot of these is bound. Under `PreRegistered`, the
     /// client's registered slot has to be one of them.
     pub slots: ClientSlotRange,
+    /// The pool `slots` are numbered in.
+    #[serde(default, skip_serializing_if = "ClientPool::is_required")]
+    pub pool: ClientPool,
 }
 
 /// The client slots from `first` to `last`, both included. A client that can use several slots
@@ -445,7 +500,10 @@ impl fmt::Display for ClientSlotRange {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientAdmission {
     pub execution_id: ExecutionId,
+    /// The slot within `pool`.
     pub client_index: ClientIndex,
+    #[serde(default, skip_serializing_if = "ClientPool::is_required")]
+    pub pool: ClientPool,
     pub input_range: Option<InputRange>,
     pub output_rights: OutputRights,
 }
@@ -454,7 +512,10 @@ pub struct ClientAdmission {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientAdmissionRecord {
     pub client: ClientIdentity,
+    /// The slot within `pool`.
     pub client_index: ClientIndex,
+    #[serde(default, skip_serializing_if = "ClientPool::is_required")]
+    pub pool: ClientPool,
     pub input_range: Option<InputRange>,
     pub output_rights: OutputRights,
 }
@@ -464,6 +525,7 @@ impl ClientAdmissionRecord {
         ClientAdmission {
             execution_id,
             client_index: self.client_index,
+            pool: self.pool,
             input_range: self.input_range,
             output_rights: self.output_rights,
         }
@@ -473,7 +535,8 @@ impl ClientAdmissionRecord {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClientAdmissionSet {
     pub execution_id: ExecutionId,
-    /// One record per slot, ascending `client_index`.
+    /// One record per bound slot: the required slots in ascending `client_index`, then the
+    /// optional slots that take part, in ascending `client_index`.
     pub records: Vec<ClientAdmissionRecord>,
 }
 
@@ -525,6 +588,8 @@ pub enum AdmissionError {
     },
     #[error("this client holds no admission to execution {execution_id}")]
     NotAdmitted { execution_id: ExecutionId },
+    #[error("the optional clients' window of execution {execution_id} has closed")]
+    OptionalWindowClosed { execution_id: ExecutionId },
     #[error("a reservation must name exactly the admitted input range {admitted:?}")]
     ReservationOutsideAdmission { admitted: Option<InputRange> },
     #[error(
@@ -762,6 +827,7 @@ mod tests {
                     .into_iter()
                     .enumerate()
                     .map(|(position, identity)| PreRegisteredClient {
+                        pool: Default::default(),
                         identity,
                         client_slot: ClientIndex(position as u32),
                     })
@@ -804,6 +870,7 @@ mod tests {
                 clients: pairs
                     .into_iter()
                     .map(|(identity, client_slot)| PreRegisteredClient {
+                        pool: Default::default(),
                         identity,
                         client_slot: ClientIndex(client_slot),
                     })
@@ -902,6 +969,7 @@ mod tests {
         // The largest admission set: every number at its largest, every identity a 65-byte
         // point of 0xff bytes.
         let record = ClientAdmissionRecord {
+            pool: Default::default(),
             client: vec![0xff; 65],
             client_index: ClientIndex(MAX_CLIENT_SLOTS - 1),
             input_range: Some(InputRange {

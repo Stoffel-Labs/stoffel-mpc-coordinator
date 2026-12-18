@@ -29,6 +29,7 @@ use p256::{pkcs8::DecodePrivateKey, SecretKey};
 use rand::{rngs::StdRng, RngCore, SeedableRng};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -39,12 +40,12 @@ use stoffel_mpc_coordinator_shared::{
     rpc::{CapacityClass, RPCServerHandle, RpcServerLimits},
     sealed_output_signing_bytes, sign_with_pkcs8, verify_identity_signature, AbortReason,
     AdmissionError, AdmissionPolicy, AdmissionPolicyKind, AssociationRequest, ClientAdmission,
-    ClientAdmissionRecord, ClientAdmissionSet, ClientIndex, ClientSlotTable, Coordinator,
-    CoordinatorError, ExecutionDeadlines, ExecutionId, ExecutionOutcome, InputRange, KeyAlgorithm,
-    NodeRoster, NodeRosterWire, OutputRights, PositionedShare, Reconstruction, RegistrationError,
-    RegistrationNonce, RosterDigest, Round, RpcRefusal, ServerPin, ShareBound, SpkiDer,
-    SubmissionError, UnixSeconds, MAX_ENTRY_NAME_BYTES, MAX_MASKED_INPUT_BYTES,
-    MAX_SEALED_OUTPUT_BYTES,
+    ClientAdmissionRecord, ClientAdmissionSet, ClientIndex, ClientPool, ClientSlotSpec,
+    ClientSlotTable, Coordinator, CoordinatorError, ExecutionDeadlines, ExecutionId,
+    ExecutionOutcome, InputRange, KeyAlgorithm, NodeRoster, NodeRosterWire, OutputRights,
+    PositionedShare, Reconstruction, RegistrationError, RegistrationNonce, RosterDigest, Round,
+    RpcRefusal, ServerPin, ShareBound, SpkiDer, SubmissionError, UnixSeconds, MAX_ENTRY_NAME_BYTES,
+    MAX_MASKED_INPUT_BYTES, MAX_SEALED_OUTPUT_BYTES,
 };
 use tokio::sync::{oneshot, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -226,9 +227,75 @@ pub struct ExecutionRequest {
     /// Durable LocalStorage for a standing execution, when selected by the operator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage: Option<DurableStorage>,
+    /// A pool of optional client slots besides the required `client_slots`: the execution runs
+    /// with whichever of them connect in time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_clients: Option<OptionalClients>,
+}
+
+/// The optional client pool: `count` slots, numbered from 0 in [`ClientPool::Optional`]
+/// independently of the required slots, each taking `input_count` inputs and no outputs.
+///
+/// An optional client connects by binding an optional slot and reserving its input masks. Optional
+/// slots that have not connected when the window closes are left out of the execution: the
+/// admission set frozen at `InputCollection` names only the optional clients that connected,
+/// and those must then submit their inputs like a required client. The window opens when the
+/// execution enters `InputMaskReservation`, and `InputCollection` waits for the window to
+/// close unless every optional slot has connected before.
+///
+/// Optional slots take inputs and receive no outputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptionalClients {
+    pub count: NonZeroU32,
+    pub input_count: NonZeroU32,
+    pub window_seconds: NonZeroU32,
 }
 
 impl ExecutionRequest {
+    /// The slots of both pools in one table, as the inputs are laid out: the required slots,
+    /// then the optional ones. Table position `client_slots.capacity() + k` is optional slot
+    /// `k`; the input ranges and mask indices are this table's.
+    pub fn slot_table(&self) -> ClientSlotTable {
+        let mut slots = self.client_slots.slots().to_vec();
+        if let Some(optional) = self.optional_clients {
+            slots.extend((0..optional.count.get()).map(|_| ClientSlotSpec {
+                input_count: optional.input_count.get().into(),
+                output_count: 0,
+            }));
+        }
+        ClientSlotTable::new(slots)
+    }
+
+    /// The number of slots in `pool`.
+    pub fn pool_size(&self, pool: ClientPool) -> u32 {
+        match pool {
+            ClientPool::Required => self.client_slots.capacity(),
+            ClientPool::Optional => self
+                .optional_clients
+                .map_or(0, |optional| optional.count.get()),
+        }
+    }
+
+    /// The [`Self::slot_table`] position of slot `index` of `pool`.
+    pub fn table_index(&self, pool: ClientPool, index: ClientIndex) -> Option<ClientIndex> {
+        if index.0 >= self.pool_size(pool) {
+            return None;
+        }
+        Some(match pool {
+            ClientPool::Required => index,
+            ClientPool::Optional => ClientIndex(self.client_slots.capacity() + index.0),
+        })
+    }
+
+    /// The pool and slot of [`Self::slot_table`] position `table`.
+    pub fn pool_index(&self, table: ClientIndex) -> (ClientPool, ClientIndex) {
+        let required = self.client_slots.capacity();
+        if table.0 < required {
+            (ClientPool::Required, table)
+        } else {
+            (ClientPool::Optional, ClientIndex(table.0 - required))
+        }
+    }
     /// The rows of the validation table that read neither coordinator state nor the minted
     /// identity, in table order.
     pub fn validate(&self, now: UnixSeconds) -> Result<(), RegistrationError> {
@@ -245,7 +312,11 @@ impl ExecutionRequest {
             });
         }
         self.client_slots.check_bounds()?;
-        self.admission.check(&self.client_slots)?;
+        if self.optional_clients.is_some() {
+            self.slot_table().check_bounds()?;
+        }
+        self.admission
+            .check_pools(&self.client_slots, self.pool_size(ClientPool::Optional))?;
         self.admission.check_deadlines(self.deadlines, now)
     }
 }
@@ -388,6 +459,8 @@ pub struct ExecutionSummary {
     pub admission: AdmissionPolicyKind,
     pub deadlines: Option<ExecutionDeadlines>,
     pub round: Round,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub optional_clients: Option<OptionalClients>,
 }
 
 /// One slot's masked inputs exactly as its client submitted them and the coordinator delivered
@@ -1832,7 +1905,8 @@ impl CoordinatorRPCBaseError {
     /// The code an `AdmissionError` is returned with.
     pub const fn of_admission(error: &AdmissionError) -> Self {
         match error {
-            AdmissionError::AssociationClosed { .. } => Self::AssociationClosed,
+            AdmissionError::AssociationClosed { .. }
+            | AdmissionError::OptionalWindowClosed { .. } => Self::AssociationClosed,
             AdmissionError::SlotRangeTaken { .. } => Self::SlotRangeTaken,
             AdmissionError::SlotOutOfRange { .. } => Self::SlotOutOfRange,
             AdmissionError::SlotTaken { .. } => Self::SlotTaken,
@@ -2400,6 +2474,15 @@ struct CoordinatorExecutionState {
     /// Serializes every broadcast of the execution. Lock order: delivery guard, then the
     /// coordinator state mutex.
     delivery: Arc<Mutex<()>>,
+    /// When the optional clients' window closes: set on entering `InputMaskReservation`.
+    optional_window_closes: Option<SystemTime>,
+    /// Whether the deadline sweeper has re-checked the rounds after the window closed.
+    optional_window_swept: bool,
+    /// Wakes the deadline sweeper when the window opens, so it sleeps until the window closes.
+    sweeper_wake: Arc<Notify>,
+    /// The registration's `slot_table`: the slots of both pools. Every `ClientIndex` in this
+    /// state is a position in it.
+    slot_table: ClientSlotTable,
 }
 
 /// The client→slot bindings of one execution. A binding is only ever added.
@@ -2414,6 +2497,9 @@ struct ClientAdmissions {
 
 struct AdmittedClient {
     client: ClientIdentity,
+    /// The slot's position in the execution's slot table.
+    index: ClientIndex,
+    /// What the client is told: its slot within its pool.
     admission: ClientAdmission,
     /// The request that bound or first claimed the slot. `None` only for a pre-registered slot
     /// whose client has not called `associate_client` yet.
@@ -2436,13 +2522,14 @@ impl ClientAdmissions {
     fn bind(
         &mut self,
         client: ClientIdentity,
+        index: ClientIndex,
         admission: ClientAdmission,
         request: Option<AssociationRequest>,
     ) {
-        let index = admission.client_index;
         self.by_identity.insert(client.clone(), index);
         self.slots[index.0 as usize] = Some(AdmittedClient {
             client,
+            index,
             admission,
             request,
             reserved: false,
@@ -2465,10 +2552,6 @@ impl ClientAdmissions {
         self.slots
             .get_mut(index.0 as usize)
             .and_then(Option::as_mut)
-    }
-
-    fn unbound(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.is_none()).count()
     }
 
     fn identities(&self) -> impl Iterator<Item = &ClientIdentity> {
@@ -2660,7 +2743,8 @@ impl CoordinatorRPCServerConnectionBase {
                 ));
             }
             slot.submission = Some(submission.clone());
-            execution.admissions.submission_order.push(client_index);
+            let index = slot.index;
+            execution.admissions.submission_order.push(index);
             (execution.submission_sinks.take(), hook)
         };
 
@@ -3060,7 +3144,11 @@ impl CoordinatorRPCServerSharedBase {
         }
 
         let nonce = RegistrationNonce::generate();
-        let execution = CoordinatorExecutionState::new(Arc::new(registration), nonce);
+        let execution = CoordinatorExecutionState::new(
+            Arc::new(registration),
+            nonce,
+            self.sweeper_wake.clone(),
+        );
         for identity in execution.admissions.identities() {
             *self.bound_identities.entry(identity.clone()).or_default() += 1;
         }
@@ -3415,7 +3503,7 @@ impl CoordinatorRPCServerSharedBase {
 
     /// Removes retention-expired executions, and returns the executions whose deadlines are due
     /// together with the earliest instant anything is due next.
-    fn sweep(&mut self) -> (Vec<ExecutionId>, Option<Instant>) {
+    fn sweep(&mut self) -> (Vec<ExecutionId>, Vec<ExecutionId>, Option<Instant>) {
         let now_instant = Instant::now();
         let now_system = SystemTime::now();
         let expired = self
@@ -3433,8 +3521,22 @@ impl CoordinatorRPCServerSharedBase {
         }
 
         let mut due = Vec::new();
+        let mut windows_closed = Vec::new();
         let mut next: Option<Instant> = None;
         let mut consider = |at: Instant| next = Some(next.map_or(at, |earliest| earliest.min(at)));
+        for (execution_id, execution) in &mut self.executions {
+            if execution.aborted.is_none() && !execution.optional_window_swept {
+                if let Some(closes) = execution.optional_window_closes {
+                    match closes.duration_since(now_system) {
+                        Ok(wait) if !wait.is_zero() => consider(now_instant + wait),
+                        _ => {
+                            execution.optional_window_swept = true;
+                            windows_closed.push(*execution_id);
+                        }
+                    }
+                }
+            }
+        }
         for (execution_id, execution) in &self.executions {
             if let Some(until) = execution.retained_until {
                 consider(until);
@@ -3454,7 +3556,7 @@ impl CoordinatorRPCServerSharedBase {
                 consider(now_instant + wait);
             }
         }
-        (due, next)
+        (due, windows_closed, next)
     }
 }
 
@@ -3462,16 +3564,22 @@ impl CoordinatorExecutionState {
     fn new(
         registration: Arc<ExecutionRegistration>,
         registration_nonce: RegistrationNonce,
+        sweeper_wake: Arc<Notify>,
     ) -> Self {
-        let slots = &registration.request.client_slots;
-        let mut admissions = ClientAdmissions::new(slots.slots().len());
+        let slot_table = registration.request.slot_table();
+        let mut admissions = ClientAdmissions::new(slot_table.slots().len());
         if let AdmissionPolicy::PreRegistered { clients } = &registration.request.admission {
             // The slot each client names, not its position: the position is the node-side
             // client ordinal, which the coordinator never reasons about.
             for client in clients {
+                let index = registration
+                    .request
+                    .table_index(client.pool, client.client_slot)
+                    .expect("registration checked the pre-registered slots");
                 admissions.bind(
                     client.identity.clone(),
-                    admission_of(&registration, client.client_slot),
+                    index,
+                    admission_of(&registration, &slot_table, index),
                     None,
                 );
             }
@@ -3495,6 +3603,10 @@ impl CoordinatorExecutionState {
             outputs: HashMap::new(),
             output_waiters: HashMap::new(),
             delivery: Arc::new(Mutex::new(())),
+            optional_window_closes: None,
+            optional_window_swept: false,
+            sweeper_wake,
+            slot_table,
         }
     }
 
@@ -3502,19 +3614,82 @@ impl CoordinatorExecutionState {
         self.registration.execution_id
     }
 
-    /// The masked inputs of slots that have inputs but no submission.
+    /// Whether `index` is one of the registration's optional slots.
+    fn is_optional(&self, index: ClientIndex) -> bool {
+        index >= self.first_optional_slot()
+    }
+
+    /// The table position of the first optional slot; the table's capacity when there is none.
+    fn first_optional_slot(&self) -> ClientIndex {
+        ClientIndex(self.registration.request.client_slots.capacity())
+    }
+
+    /// Whether the optional clients' window has closed by `now`.
+    fn optional_window_closed(&self, now: SystemTime) -> bool {
+        self.optional_window_closes
+            .is_some_and(|closes| now >= closes)
+    }
+
+    /// Whether the optional client of `index` has connected: bound its slot and reserved its
+    /// input masks.
+    fn optional_connected(&self, index: ClientIndex) -> bool {
+        self.admissions
+            .slot(index)
+            .is_some_and(|slot| slot.reserved)
+    }
+
+    /// Whether `index` takes part in the execution's inputs: every required slot, and the
+    /// optional slots that connected. Once the admission set is frozen, exactly its slots.
+    fn takes_part(&self, index: ClientIndex) -> bool {
+        if !self.is_optional(index) {
+            return true;
+        }
+        match &self.frozen_admissions {
+            Some(frozen) => self
+                .admissions
+                .slot(index)
+                .is_some_and(|slot| frozen.record_of(&slot.client).is_some()),
+            None => self.optional_connected(index),
+        }
+    }
+
+    /// Required slots nobody has bound yet. Optional slots never hold an execution up.
+    fn unbound_required(&self) -> usize {
+        (0..self.first_optional_slot().0)
+            .map(ClientIndex)
+            .filter(|&index| self.admissions.slot(index).is_none())
+            .count()
+    }
+
+    /// Whether the optional clients may still connect at `now`: the window has not opened or
+    /// not closed yet, and some optional slot has not connected.
+    fn awaiting_optional_clients(&self, now: SystemTime) -> bool {
+        if self.registration.request.optional_clients.is_none() {
+            return false;
+        }
+        let capacity = self.slot_table.capacity();
+        let first = self.first_optional_slot().0;
+        let all_connected =
+            (first..capacity).all(|slot| self.optional_connected(ClientIndex(slot)));
+        !all_connected
+            && self
+                .optional_window_closes
+                .is_none_or(|closes| now < closes)
+    }
+
+    /// The masked inputs of slots that take part, have inputs and have no submission.
     fn missing_inputs(&self) -> u64 {
-        self.registration
-            .request
-            .client_slots
+        self.slot_table
             .slots()
             .iter()
             .enumerate()
             .filter(|(position, spec)| {
+                let index = ClientIndex(*position as u32);
                 spec.input_count > 0
+                    && self.takes_part(index)
                     && self
                         .admissions
-                        .slot(ClientIndex(*position as u32))
+                        .slot(index)
                         .is_none_or(|slot| slot.submission.is_none())
             })
             .map(|(_, spec)| spec.input_count)
@@ -3538,7 +3713,7 @@ impl CoordinatorExecutionState {
             return None;
         }
         let deadlines = self.registration.request.deadlines?;
-        let unbound_slots = self.admissions.unbound();
+        let unbound_slots = self.unbound_required();
         if now >= deadlines.association.as_system_time()
             && self.association_open()
             && unbound_slots > 0
@@ -3567,7 +3742,7 @@ impl CoordinatorExecutionState {
             return Vec::new();
         };
         let mut pending = Vec::new();
-        if self.association_open() && self.admissions.unbound() > 0 {
+        if self.association_open() && self.unbound_required() > 0 {
             pending.push(deadlines.association);
         }
         if self.before_mpc_execution() && self.missing_inputs() > 0 {
@@ -3594,7 +3769,7 @@ impl CoordinatorExecutionState {
     /// is not enough: entering `MPCExecution` while input slots are still empty would run the
     /// program on a truncated input set, silently censoring the clients that had not submitted.
     fn blocking_precondition(&self, next_round: Round) -> Option<String> {
-        let slots = &self.registration.request.client_slots;
+        let slots = &self.slot_table;
         let input_skip = self.is_input_skip(next_round);
         if next_round == Round::MPCExecution && !input_skip {
             let missing = self.missing_inputs();
@@ -3606,12 +3781,38 @@ impl CoordinatorExecutionState {
             }
         }
         if next_round == Round::InputCollection || input_skip {
-            let unbound = self.admissions.unbound();
+            let unbound = self.unbound_required();
             if unbound > 0 {
                 return Some(format!(
                     "{unbound} of {} client slots are unbound",
                     slots.capacity()
                 ));
+            }
+        }
+        if next_round == Round::InputCollection
+            && self.registration.request.optional_clients.is_some()
+        {
+            // The nodes learn which optional clients take part from the admission set frozen
+            // here, so every required client must have reserved too: nodes cannot wait for
+            // reservations by count when optional ones may arrive in between.
+            let unreserved = (0..slots.capacity())
+                .map(ClientIndex)
+                .filter(|&index| {
+                    !self.is_optional(index)
+                        && slots.input_range(index).is_some()
+                        && self
+                            .admissions
+                            .slot(index)
+                            .is_none_or(|slot| !slot.reserved)
+                })
+                .count();
+            if unreserved > 0 {
+                return Some(format!(
+                    "{unreserved} required client slots have not reserved their input masks"
+                ));
+            }
+            if self.awaiting_optional_clients(SystemTime::now()) {
+                return Some("the optional clients' window is still open".to_owned());
             }
         }
         if input_skip && slots.n_inputs() > 0 {
@@ -3702,6 +3903,16 @@ impl CoordinatorExecutionState {
                 self.freeze_admissions();
             }
 
+            if next_round == Round::InputMaskReservation {
+                if let Some(optional) = self.registration.request.optional_clients {
+                    self.optional_window_closes = Some(
+                        SystemTime::now()
+                            + Duration::from_secs(optional.window_seconds.get().into()),
+                    );
+                    self.sweeper_wake.notify_one();
+                }
+            }
+
             self.round_events.insert(next_round, event.clone());
             self.round = next_round;
             let sinks = self
@@ -3729,9 +3940,11 @@ impl CoordinatorExecutionState {
             .slots
             .iter()
             .flatten()
+            .filter(|slot| !self.is_optional(slot.index) || slot.reserved)
             .map(|slot| ClientAdmissionRecord {
                 client: slot.client.clone(),
                 client_index: slot.admission.client_index,
+                pool: slot.admission.pool,
                 input_range: slot.admission.input_range,
                 output_rights: slot.admission.output_rights,
             })
@@ -3759,18 +3972,19 @@ impl CoordinatorExecutionState {
     }
 }
 
+/// What the client bound to table position `index` is told: its slot within its pool.
 fn admission_of(
     registration: &ExecutionRegistration,
-    client_index: ClientIndex,
+    slot_table: &ClientSlotTable,
+    index: ClientIndex,
 ) -> ClientAdmission {
+    let (pool, client_index) = registration.request.pool_index(index);
     ClientAdmission {
         execution_id: registration.execution_id,
         client_index,
-        input_range: registration.request.client_slots.input_range(client_index),
-        output_rights: registration
-            .request
-            .client_slots
-            .output_rights(client_index),
+        pool,
+        input_range: slot_table.input_range(index),
+        output_rights: slot_table.output_rights(index),
     }
 }
 
@@ -3845,15 +4059,45 @@ async fn abort_execution_for(
     drop(waiters);
 }
 
+/// Applies the rounds that only the closing of `execution_id`'s optional-client window held.
+async fn advance_after_window(
+    state: &Arc<Mutex<CoordinatorRPCServerSharedBase>>,
+    execution_id: ExecutionId,
+) {
+    let Some(delivery) = ({
+        let shared = state.lock().await;
+        shared
+            .executions
+            .get(&execution_id)
+            .map(|execution| execution.delivery.clone())
+    }) else {
+        return;
+    };
+    let _delivery_guard = delivery.lock().await;
+    let transitions = {
+        let mut shared = state.lock().await;
+        let quorum = shared.transition_quorum();
+        let roster_head = shared.mpc_nodes[0].clone();
+        let Some(execution) = shared.executions.get_mut(&execution_id) else {
+            return;
+        };
+        execution.try_advance(quorum, &roster_head)
+    };
+    deliver_transitions(transitions);
+}
+
 /// One deadline sweeper per listener: sleeps until the earliest pending deadline or retention
 /// expiry, or until a registration or retention wakes it, then acts on what is due.
 fn spawn_deadline_sweeper(state: Arc<Mutex<CoordinatorRPCServerSharedBase>>) -> JoinHandle<()> {
     tokio::spawn(async move {
         let wake = state.lock().await.sweeper_wake.clone();
         loop {
-            let (due, next) = state.lock().await.sweep();
+            let (due, windows_closed, next) = state.lock().await.sweep();
             for execution_id in due {
                 abort_if_due(&state, execution_id).await;
+            }
+            for execution_id in windows_closed {
+                advance_after_window(&state, execution_id).await;
             }
             match next {
                 Some(at) => {
@@ -4052,6 +4296,7 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             admission: registration.request.admission.kind(),
             deadlines: registration.request.deadlines,
             round,
+            optional_clients: registration.request.optional_clients,
         })
     }
 
@@ -4101,7 +4346,9 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             return match &slot.request {
                 Some(recorded) if *recorded == request => Ok(slot.admission.clone()),
                 None => {
-                    if !request.slots.contains(slot.admission.client_index) {
+                    if request.pool != slot.admission.pool
+                        || !request.slots.contains(slot.admission.client_index)
+                    {
                         return Err(admission_refusal(
                             AdmissionError::PreRegisteredSlotMismatch {
                                 registered: slot.admission.client_index,
@@ -4137,8 +4384,9 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             AdmissionPolicy::Open => request.slots,
         };
 
-        // 8. Slot.
-        let capacity = registration.request.client_slots.capacity();
+        // 8. Slot, within the requested pool.
+        let pool = request.pool;
+        let capacity = registration.request.pool_size(pool);
         if requested.first.0 >= capacity {
             return Err(admission_refusal(AdmissionError::SlotOutOfRange {
                 execution_id,
@@ -4146,9 +4394,15 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                 slots: capacity,
             }));
         }
+        if pool == ClientPool::Optional && execution.optional_window_closed(SystemTime::now()) {
+            return Err(admission_refusal(AdmissionError::OptionalWindowClosed {
+                execution_id,
+            }));
+        }
         let Some(client_index) = (requested.first.0..capacity)
             .map(ClientIndex)
             .take_while(|slot| requested.contains(*slot))
+            .filter_map(|slot| registration.request.table_index(pool, slot))
             .find(|slot| execution.admissions.slot(*slot).is_none())
         else {
             return Err(admission_refusal(if requested.first == requested.last {
@@ -4165,19 +4419,20 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
         };
 
         // 9. Output slots need a key output shares can be sealed to.
-        if registration.request.client_slots.slots()[client_index.0 as usize].output_count > 0
-            && !sealable
-        {
+        if execution.slot_table.slots()[client_index.0 as usize].output_count > 0 && !sealable {
             return Err(admission_refusal(AdmissionError::UnsupportedClientKey {
                 client_index,
             }));
         }
 
         // 10. Bind, index the identity, and apply any round this binding released.
-        let admission = admission_of(&registration, client_index);
-        execution
-            .admissions
-            .bind(self.id.clone(), admission.clone(), Some(request));
+        let admission = admission_of(&registration, &execution.slot_table, client_index);
+        execution.admissions.bind(
+            self.id.clone(),
+            client_index,
+            admission.clone(),
+            Some(request),
+        );
         let transitions = execution.try_advance(quorum, &roster_head);
         *shared.bound_identities.entry(self.id.clone()).or_default() += 1;
         drop(guard);
@@ -4328,6 +4583,18 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                     AdmissionError::ReservationOutsideAdmission { admitted: None },
                 ));
             };
+            let client_index = slot.index;
+            if execution.is_optional(client_index)
+                && execution.optional_window_closed(SystemTime::now())
+            {
+                return Err(admission_refusal(AdmissionError::OptionalWindowClosed {
+                    execution_id,
+                }));
+            }
+            let slot = execution
+                .admissions
+                .slot_of_mut(&self.id)
+                .expect("checked above");
             if slot.reserved {
                 return Err(refusal(
                     CoordinatorRPCBaseError::ClientAlreadyReserved,
@@ -4343,7 +4610,7 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             }
             slot.reserved = true;
             let client = slot.client.clone();
-            let client_index = slot.admission.client_index;
+            let client_index = slot.index;
             execution.admissions.reservation_order.push(client_index);
             (client, range, execution.reservation_sinks.take())
         };
@@ -4356,6 +4623,9 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             .collect::<Vec<_>>();
 
         let mut shared = self.d.lock().await;
+        let quorum = shared.transition_quorum();
+        let roster_head = shared.mpc_nodes[0].clone();
+        let mut transitions = Vec::new();
         if let Some(execution) = shared.executions.get_mut(&execution_id) {
             match execution.aborted.clone() {
                 Some(reason) => {
@@ -4366,9 +4636,13 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
                     for entry in delivered {
                         execution.reservation_sinks.park(entry);
                     }
+                    // With optional clients, `InputCollection` may have been waiting on this
+                    // reservation.
+                    transitions = execution.try_advance(quorum, &roster_head);
                 }
             }
         }
+        deliver_transitions(transitions);
         Ok(())
     }
 
@@ -5974,6 +6248,7 @@ mod wire_tests {
                 input: UnixSeconds(u64::MAX),
             }),
             round: Round::OutputDistribution,
+            optional_clients: None,
         };
         let summary_len = serde_json::to_vec(&summary).unwrap().len();
         assert!(summary_len < TEN_MIB, "summary is {summary_len} bytes");

@@ -403,6 +403,7 @@ fn pre_registered_clients(
             .into_iter()
             .enumerate()
             .map(|(slot, identity)| PreRegisteredClient {
+                pool: Default::default(),
                 identity,
                 client_slot: ClientIndex(slot as u32),
             })
@@ -515,6 +516,7 @@ fn request_from_args(
 
     let request = ExecutionRequest {
         storage: None,
+        optional_clients: None,
         program_hash,
         entry: args.entry.clone(),
         client_slots,
@@ -959,6 +961,7 @@ mod tests {
         assert_eq!(
             clients[1],
             PreRegisteredClient {
+                pool: Default::default(),
                 identity: identity_of_certificate(&fixture.path("client1.crt")).unwrap(),
                 client_slot: ClientIndex(1),
             },
