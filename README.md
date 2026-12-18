@@ -71,6 +71,22 @@ optional slot has connected. The admission set frozen then names only the
 optional clients that connected, and those must submit like required clients.
 Optional slots are refused once the window has closed.
 
+An execution request may set `direct_inputs` (with `grace_period_seconds`, how long the
+parties wait for the clients to connect to them), under
+either admission policy and with or without optional clients. Its clients then send
+their inputs straight to the parties, which run the backend's client input protocol
+with them over their mesh, so the coordinator reserves no masks and collects no
+inputs: a client's admission names no input range. Open clients still bind their
+slots here; the optional clients' window then opens with `Preprocessing`, and an
+optional client has connected once it has bound its slot. The parties skip from
+`Preprocessing` to `MPCExecution` once every required slot is bound and the window
+has closed or every optional slot is bound. That freezes the admission set with
+every bound slot, which the parties check the clients against; which clients took
+part is for the parties to agree on, from the clients that connect to them within
+the grace period. The optional window bounds only how long open optional clients may
+bind their slots here; the grace period is independent of it. The coordinator still
+drives the rounds and delivers outputs.
+
 With `--program`, the client slots come from the program's IO manifest (its `client_slot`s must be
 `0..k`), and the registration hash is `program_hash_of` the program bytes; `--hash <64-hex>`
 registers a hash instead, with the slots given as `--client-io <inputs>:<outputs>,…`.

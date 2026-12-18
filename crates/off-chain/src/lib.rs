@@ -231,6 +231,26 @@ pub struct ExecutionRequest {
     /// with whichever of them connect in time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_clients: Option<OptionalClients>,
+    /// Clients send their inputs straight to the parties instead of through this coordinator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_inputs: Option<DirectInputs>,
+}
+
+/// Party-direct client inputs: the parties take the clients' inputs over their mesh, so this
+/// coordinator reserves no masks and collects no inputs for the execution. It still binds open
+/// clients to their slots, moves the execution through its rounds, freezes the admission set the
+/// parties check the clients against, and delivers outputs.
+///
+/// The parties skip from `Preprocessing` to `MPCExecution`, which freezes the admission set with
+/// every bound slot, optional ones included: which optional clients took part is for the parties
+/// to agree on, from the clients that reached them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectInputs {
+    /// How long the parties wait for the clients to connect to them, once the coordinator has
+    /// let the execution start: a required client that has not reached every party by then
+    /// aborts the execution, an optional one is left out. Independent of the optional clients'
+    /// window, which bounds only how long open optional clients may bind their slots here.
+    pub grace_period_seconds: NonZeroU32,
 }
 
 /// The optional client pool: `count` slots, numbered from 0 in [`ClientPool::Optional`]
@@ -461,6 +481,9 @@ pub struct ExecutionSummary {
     pub round: Round,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub optional_clients: Option<OptionalClients>,
+    /// Set when the clients send their inputs straight to the parties.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_inputs: Option<DirectInputs>,
 }
 
 /// One slot's masked inputs exactly as its client submitted them and the coordinator delivered
@@ -3631,11 +3654,12 @@ impl CoordinatorExecutionState {
     }
 
     /// Whether the optional client of `index` has connected: bound its slot and reserved its
-    /// input masks.
+    /// input masks, or, with party-direct inputs, which reserve none here, bound its slot.
     fn optional_connected(&self, index: ClientIndex) -> bool {
+        let direct = self.registration.request.direct_inputs.is_some();
         self.admissions
             .slot(index)
-            .is_some_and(|slot| slot.reserved)
+            .is_some_and(|slot| slot.reserved || direct)
     }
 
     /// Whether `index` takes part in the execution's inputs: every required slot, and the
@@ -3815,7 +3839,14 @@ impl CoordinatorExecutionState {
                 return Some("the optional clients' window is still open".to_owned());
             }
         }
-        if input_skip && slots.n_inputs() > 0 {
+        if input_skip
+            && self.registration.request.direct_inputs.is_some()
+            && self.awaiting_optional_clients(SystemTime::now())
+        {
+            return Some("the optional clients' window is still open".to_owned());
+        }
+        // Party-direct inputs never pass through this coordinator, so their rounds are skipped.
+        if input_skip && slots.n_inputs() > 0 && self.registration.request.direct_inputs.is_none() {
             return Some(format!(
                 "the registration has {} inputs; the input rounds cannot be skipped",
                 slots.n_inputs()
@@ -3903,7 +3934,13 @@ impl CoordinatorExecutionState {
                 self.freeze_admissions();
             }
 
-            if next_round == Round::InputMaskReservation {
+            // With party-direct inputs no masks are reserved, so the window opens with
+            // Preprocessing: optional clients bind their slots within it.
+            let window_opens = match self.registration.request.direct_inputs {
+                None => Round::InputMaskReservation,
+                Some(_) => Round::Preprocessing,
+            };
+            if next_round == window_opens {
                 if let Some(optional) = self.registration.request.optional_clients {
                     self.optional_window_closes = Some(
                         SystemTime::now()
@@ -3940,7 +3977,7 @@ impl CoordinatorExecutionState {
             .slots
             .iter()
             .flatten()
-            .filter(|slot| !self.is_optional(slot.index) || slot.reserved)
+            .filter(|slot| !self.is_optional(slot.index) || self.optional_connected(slot.index))
             .map(|slot| ClientAdmissionRecord {
                 client: slot.client.clone(),
                 client_index: slot.admission.client_index,
@@ -3983,7 +4020,13 @@ fn admission_of(
         execution_id: registration.execution_id,
         client_index,
         pool,
-        input_range: slot_table.input_range(index),
+        // A party-direct client reserves no masks here; the parties hand them out themselves.
+        input_range: registration
+            .request
+            .direct_inputs
+            .is_none()
+            .then(|| slot_table.input_range(index))
+            .flatten(),
         output_rights: slot_table.output_rights(index),
     }
 }
@@ -4297,6 +4340,7 @@ impl CoordinatorRPCBaseServer for CoordinatorRPCServerConnectionBase {
             deadlines: registration.request.deadlines,
             round,
             optional_clients: registration.request.optional_clients,
+            direct_inputs: registration.request.direct_inputs,
         })
     }
 
@@ -6232,6 +6276,7 @@ mod wire_tests {
         let identity = vec![0xff; 65];
         let signature = vec![0xff; 72];
         let summary = ExecutionSummary {
+            direct_inputs: None,
             execution_id: ExecutionId::from_bytes([0xff; 32]),
             registration_nonce: RegistrationNonce::from_bytes([0xff; 32]),
             program_hash: [0xff; 32],

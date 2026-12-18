@@ -515,6 +515,7 @@ fn request_from_args(
     };
 
     let request = ExecutionRequest {
+        direct_inputs: None,
         storage: None,
         optional_clients: None,
         program_hash,

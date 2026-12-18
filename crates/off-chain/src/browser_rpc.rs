@@ -2339,6 +2339,7 @@ mod tests {
             .register_execution_at(
                 execution_id(),
                 ExecutionRequest {
+                    direct_inputs: None,
                     storage: None,
                     optional_clients: None,
                     program_hash: [1; 32],

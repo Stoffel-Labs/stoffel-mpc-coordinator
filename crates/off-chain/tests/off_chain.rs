@@ -19,7 +19,7 @@ use stoffel_mpc_coordinator_off_chain::tests::fake_coord::{
 };
 use stoffel_mpc_coordinator_off_chain::{
     admitted_reservations, AssignedMaskReservation, CoordinatorIncarnation, CoordinatorLink,
-    CoordinatorRPCBaseClient, CoordinatorRPCServerSharedBase, DeliveryHooks, Event,
+    CoordinatorRPCBaseClient, CoordinatorRPCServerSharedBase, DeliveryHooks, DirectInputs, Event,
     ExecutionNotice, ExecutionRegistration, ExecutionRequest, ExecutionSummary,
     OneOffShutdownConfig, OptionalClients, PausePoint, PublishedExecution, SealedOutput,
     SealedOutputShares, WireBytes, DEFAULT_MAX_CONCURRENT_EXECUTIONS, DEFAULT_MAX_ENDED_EXECUTIONS,
@@ -149,6 +149,7 @@ fn request(
     deadlines: Option<ExecutionDeadlines>,
 ) -> ExecutionRequest {
     ExecutionRequest {
+        direct_inputs: None,
         program_hash: [1; 32],
         storage: None,
         optional_clients: None,
@@ -3250,6 +3251,7 @@ async fn a_client_reconstructs_despite_a_relabelled_or_corrupted_node_share() {
     let relay = RelayState {
         roster: roster.to_wire(),
         summary: ExecutionSummary {
+            direct_inputs: None,
             execution_id,
             registration_nonce: nonce,
             program_hash: [1; 32],
@@ -3667,6 +3669,84 @@ async fn an_optional_slot_is_refused_once_the_window_closed() {
     let mut required = harness.client(&client_cert()).await;
     let admission = required.associate_client(slot_request(0)).await.unwrap();
     assert_eq!(admission.pool, ClientPool::Required);
+}
+
+fn direct_inputs() -> Option<DirectInputs> {
+    Some(DirectInputs {
+        grace_period_seconds: NonZeroU32::new(30).unwrap(),
+    })
+}
+
+#[tokio::test]
+async fn party_direct_inputs_skip_the_coordinator_input_rounds() {
+    // With party-direct inputs, an execution with inputs takes the input skip, and its
+    // clients are told to reserve no masks here.
+    let client = client_cert();
+    let mut with_inputs = pre_registered(execution(0x9e), vec![slot(2, 1)], &[&client]);
+    with_inputs.request.direct_inputs = direct_inputs();
+    let harness = Harness::start(with_inputs).await;
+    let admission = harness
+        .client(&client)
+        .await
+        .load_client_admission()
+        .await
+        .unwrap();
+    assert_eq!(admission.input_range, None);
+    assert_eq!(admission.output_rights, receive(1));
+    harness.advance(Round::Preprocessing).await;
+    harness.advance(Round::MPCExecution).await;
+}
+
+#[tokio::test]
+async fn an_open_party_direct_execution_waits_for_its_required_clients_and_names_the_optional_ones_bound(
+) {
+    // One required slot and three optional ones, open to anyone, with a 2-second window that
+    // opens with Preprocessing.
+    let mut registration = with_optional_clients(execution(0x9f), 3, 2);
+    registration.request.direct_inputs = direct_inputs();
+    let harness = Harness::start(registration).await;
+    harness.advance(Round::Preprocessing).await;
+
+    // An optional client binds and is told to reserve nothing here.
+    let mut optional = harness.client(&client_cert()).await;
+    let admission = optional
+        .associate_client(optional_request(0, 2))
+        .await
+        .unwrap();
+    assert_eq!(admission.input_range, None);
+
+    // The input skip waits for the required client to bind, and for the window to close.
+    propose_round(&harness.coords, Round::MPCExecution).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.round().await, Some(Round::Preprocessing));
+    let mut required = harness.client(&client_cert()).await;
+    required.associate_client(slot_request(0)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(harness.round().await, Some(Round::Preprocessing));
+    harness.coords[0]
+        .wait_for_round(Round::MPCExecution)
+        .await
+        .unwrap();
+    // An optional client that comes after the window is refused.
+    let mut late = harness.client(&client_cert()).await;
+    assert!(late.associate_client(optional_request(0, 2)).await.is_err());
+
+    // The frozen set names every bound client, the optional one though it reserved nothing:
+    // which optional clients took part is for the parties to agree on.
+    let mut node = harness.client(&harness.nodes[0]).await;
+    let frozen = node.get_client_admissions().await.unwrap();
+    let slots = frozen
+        .records
+        .iter()
+        .map(|record| (record.pool, record.client_index))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        slots,
+        vec![
+            (ClientPool::Required, ClientIndex(0)),
+            (ClientPool::Optional, ClientIndex(0))
+        ]
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
