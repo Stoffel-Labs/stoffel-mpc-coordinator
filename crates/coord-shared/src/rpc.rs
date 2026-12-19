@@ -78,7 +78,9 @@ pub struct RpcServerLimits {
     /// `max_connections` pool it is meant to protect.
     pub max_connections_per_identity: usize,
     /// An unreserved connection with no call in progress, no live subscription and no call
-    /// started for this long is closed (default 30 s).
+    /// started for this long is closed (default 30 s). A connection whose identity has since
+    /// become a node or a bound client, such as an open client that took a slot on it, is
+    /// kept: it may wait any time for its execution's next round.
     pub idle_timeout: Duration,
     /// jsonrpsee's per-connection subscription bound (default 64; jsonrpsee's own default is 1024).
     pub max_subscriptions_per_connection: u32,
@@ -407,14 +409,25 @@ where
     }
 }
 
-/// Resolves after stopping `handle` once `activity` has been idle for `idle_timeout`.
-async fn close_when_idle(
+/// Resolves after stopping `handle` once `activity` has been idle for `idle_timeout`, unless
+/// the connection's identity has stopped being unreserved by then: the class is asked again
+/// whenever the connection turns idle, so a client that bound a slot on this connection after
+/// it was established keeps it, however long it waits for its execution's next round.
+async fn close_when_idle<F, Fut>(
     activity: Arc<ConnectionActivity>,
     idle_timeout: Duration,
     handle: ServerHandle,
-) {
+    current_class: F,
+) where
+    F: Fn() -> Fut,
+    Fut: Future<Output = CapacityClass>,
+{
     while let Some(left) = activity.remaining_until_idle(idle_timeout) {
         tokio::time::sleep(left).await;
+    }
+    if current_class().await != CapacityClass::Unreserved {
+        // From now on the same as a connection a bound identity established.
+        return std::future::pending().await;
     }
     let _ = handle.stop();
 }
@@ -550,6 +563,8 @@ pub async fn start_coord_with_client_identity<T: RPCServerConnection>(
                                 }
                             };
 
+                        let idle_state = rpc_server_data.clone();
+                        let idle_identity = identity.clone();
                         let activity = ConnectionActivity::new();
                         let (stop_handle, server_handle) = jsonrpsee::server::stop_channel();
                         let rpc_middleware = RpcServiceBuilder::new().layer_fn({
@@ -573,6 +588,10 @@ pub async fn start_coord_with_client_identity<T: RPCServerConnection>(
                                         activity,
                                         limits.idle_timeout,
                                         idle_handle,
+                                        || async {
+                                            let internal = idle_state.lock().await;
+                                            T::capacity_class(&internal, &idle_identity)
+                                        },
                                     )
                                     .await
                                 }
@@ -930,6 +949,10 @@ pub(crate) mod probe {
         #[method(name = "whoami")]
         async fn whoami(&self) -> RpcResult<Vec<u8>>;
 
+        /// Binds the caller, as an open client does when it takes a slot.
+        #[method(name = "bind")]
+        async fn bind(&self) -> RpcResult<()>;
+
         /// Accepts and keeps the subscription open without ever sending.
         #[subscription(name = "sub_silence", unsubscribe = "unsub_silence", item = u64)]
         async fn silence(&self) -> SubscriptionResult;
@@ -977,6 +1000,11 @@ pub(crate) mod probe {
     impl ProbeServer for ProbeConnection {
         async fn whoami(&self) -> RpcResult<Vec<u8>> {
             Ok(self.id.clone())
+        }
+
+        async fn bind(&self) -> RpcResult<()> {
+            self.state.lock().await.bound_clients.push(self.id.clone());
+            Ok(())
         }
 
         async fn silence(&self, pending: PendingSubscriptionSink) -> SubscriptionResult {
@@ -1175,6 +1203,9 @@ mod listener_tests {
         let subscribed = connect(&p256_certificate()).await.unwrap();
         let _subscription = ProbeClient::silence(&subscribed.client).await.unwrap();
         let node_connection = connect(&node).await.unwrap();
+        // An open client connects unreserved and binds a slot on the same connection.
+        let binding = connect(&p256_certificate()).await.unwrap();
+        ProbeClient::bind(&binding.client).await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(1_200)).await;
         assert!(
@@ -1189,6 +1220,11 @@ mod listener_tests {
             node_connection.client.is_connected(),
             "a node's connection is never closed for idling"
         );
+        assert!(
+            binding.client.is_connected(),
+            "a connection whose identity bound a slot after connecting is not closed for idling"
+        );
+        ProbeClient::whoami(&binding.client).await.unwrap();
         ProbeClient::whoami(&node_connection.client).await.unwrap();
 
         // Closed connections released their identity's slots.
