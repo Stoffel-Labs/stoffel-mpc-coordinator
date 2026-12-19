@@ -4655,6 +4655,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
 
 [[package]]
+name = "redb"
+version = "2.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eca1e9d98d5a7e9002d0013e18d5a9b000aee942eb134883a82f06ebffb6c01"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5469,7 +5478,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "stoffel-mpc-coordinator-bins"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -5486,39 +5495,46 @@ dependencies = [
  "stoffel-solidity-bindings-test",
  "stoffel-vm-types",
  "stoffelcrypto",
+ "thiserror 2.0.12",
  "tokio",
- "x509-parser 0.18.1",
 ]
 
 [[package]]
 name = "stoffel-mpc-coordinator-off-chain"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ark-bls12-381",
+ "ark-ec",
  "ark-ff 0.5.0",
  "ark-serialize 0.5.0",
  "ark-std 0.5.0",
  "async-trait",
  "base64 0.22.1",
  "futures-util",
+ "hex",
  "hpke",
  "jsonrpsee",
  "p256",
  "rand 0.9.5",
  "rcgen",
+ "redb",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "stoffel-mpc-coordinator-off-chain",
  "stoffel-mpc-coordinator-shared",
  "stoffelcrypto",
+ "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
+ "url",
 ]
 
 [[package]]
 name = "stoffel-mpc-coordinator-on-chain"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "alloy",
  "alloy-primitives",
@@ -5546,7 +5562,7 @@ dependencies = [
 
 [[package]]
 name = "stoffel-mpc-coordinator-shared"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "ark-bls12-381",
  "ark-ec",
@@ -5554,6 +5570,7 @@ dependencies = [
  "ark-serialize 0.5.0",
  "ark-std 0.5.0",
  "async-trait",
+ "blake3",
  "futures-util",
  "hex",
  "hpke",
@@ -5567,6 +5584,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "serde",
+ "serde_json",
  "stoffelcrypto",
  "stoffelnet",
  "thiserror 2.0.12",

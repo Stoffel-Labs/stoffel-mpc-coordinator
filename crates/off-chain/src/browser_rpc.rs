@@ -7,25 +7,37 @@
 //! there is no way for page script to present a TLS client certificate. So instead, every
 //! method here takes a `SignedBrowserRequest` and authenticates it individually, at the
 //! application layer: the browser signs `method || execution_id || created || nonce ||
-//! sha256(body) || session_token` with a P-256 keypair it fully controls (see the
+//! sha256(body) || sha256(audience) || session_token` with a P-256 session key it fully controls (see the
 //! `stoffel-wasm-client` crate), and `authenticate` verifies that signature and rejects a
 //! request whose `created` timestamp has aged out of a short freshness window, or whose
 //! `nonce` (16 CSPRNG-random bytes, fresh per request) has already been seen within that same
-//! window - the pattern RFC 9421 (HTTP Message Signatures) itself defines for this: `created`
-//! bounds how long a request stays valid and lets the server forget old nonces, `nonce` is
-//! what actually prevents replay within that window. `session_token` is always present -
-//! resolved via one prior WebAuthn ceremony (see `browser_bind_webauthn_identity`), which is
-//! also what gates the execution's roster before any of this authentication state is ever
-//! allocated. The resulting `ClientIdentity` is exactly the same kind of value the native path
-//! derives from a certificate -- the raw `subjectPublicKey` bytes -- so it plugs directly into the
-//! same `CoordinatorRPCServerConnectionBase`/`CoordinatorRPCServerSharedBase` state the native
-//! transport uses. Confidentiality and server authentication come from the TLS layer
-//! underneath, same as any ordinary `wss://` site; client authentication comes from this
-//! module instead of from the handshake.
+//! window - the pattern RFC 9421 (HTTP Message Signatures) itself defines for this.
+//!
+//! `audience` names the server the request is for: the host and port of the URL the browser
+//! dialed (`BrowserListener::audience`). Without it a malicious node could relay a browser's bind
+//! to another node, pass that node's token off as its own, and forward the requests the browser
+//! then signs, to collect the client's mask shares. The browser must take the audience from its
+//! own configuration, never from a server's answer.
+//!
+//! A session is bound once per execution, on the coordinator and on every node separately:
+//!
+//! - Pre-registered executions (`browser_bind_webauthn_identity`): the client's identity is the
+//!   public key of its registered passkey. A WebAuthn assertion by that passkey over the hash of
+//!   the session's signing and encryption keys binds the session to the identity.
+//! - Open executions (`browser_bind_open_identity`): the session signing key is itself the
+//!   client's identity, and a signature by it over the execution and both session keys binds it.
+//!
+//! The coordinator binds the identity to its slot through `associate_client`, exactly as for a
+//! native client. A browser signs its masked inputs with the session key, since it cannot sign
+//! with a passkey outside a WebAuthn ceremony; the submission names that key, and each node
+//! accepts it only for a session it bound to the same client itself (`BrowserSessions`), so the
+//! coordinator relaying the submission cannot substitute a key of its own. For the same reason a
+//! node seals a browser client's outputs to the encryption key of a session it bound itself.
 
 use crate::{
     node_rpc::NodeRPCServerInternal, AssignedMaskShare, ClientIdentity, CoordinatorRPCBaseServer,
-    CoordinatorRPCServerConnectionBase, CoordinatorRPCServerSharedBase, Round,
+    CoordinatorRPCServerConnectionBase, CoordinatorRPCServerSharedBase, Round, SealedOutputShares,
+    WireBytes,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use jsonrpsee::{
@@ -38,23 +50,96 @@ use rand::RngCore;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{hash_map::Entry, HashMap, VecDeque},
+    collections::{hash_map::Entry, HashMap, HashSet, VecDeque},
+    path::PathBuf,
     sync::Arc,
     time::{SystemTime, UNIX_EPOCH},
 };
-use stoffel_mpc_coordinator_shared::ExecutionId;
+use stoffel_mpc_coordinator_shared::{
+    rpc::{RPCServerHandle, RpcServerLimits},
+    AdmissionPolicy, AssociationRequest, ClientAdmission, ClientIndex, ClientPool, ClientSlotRange,
+    CoordinatorError, ExecutionId, OutputRights, RegistrationNonce,
+};
 use tokio::sync::Mutex;
 
 const AUTH_DOMAIN: &[u8] = b"stoffel-browser-rpc-auth";
 const AUTH_ERROR: i32 = -32050;
 const BAD_BODY: i32 = -32602;
+const NOT_REGISTERED: i32 = -32016;
+const NOT_ADMITTED: i32 = -32012;
 /// How long a signed request stays valid, and how long `NonceBook` needs to
 /// remember a nonce to catch a replay of it - generous enough for normal RPC
 /// latency and browser/server clock drift.
 const NONCE_WINDOW_SECONDS: u64 = 120;
+/// Sessions kept per client and execution. A browser binds again after losing its stored
+/// keys; past this many, the oldest session that has not submitted is forgotten.
+const MAX_SESSIONS_PER_CLIENT: usize = 8;
+
+/// Where a browser listener listens and how it authenticates browsers.
+#[derive(Clone, Debug)]
+pub struct BrowserListener {
+    pub addr: String,
+    pub port: u16,
+    /// An ordinary PEM certificate chain and key, typically CA-issued: a browser has no prompt
+    /// to accept a self-signed certificate on a raw WebSocket handshake.
+    pub cert_chain_pem: Vec<u8>,
+    pub key_pem: Vec<u8>,
+    /// The WebAuthn relying party ID, the site's own hostname (`vote.example.com`). The expected
+    /// origin is `https://{webauthn_rp_id}`.
+    pub webauthn_rp_id: String,
+    /// This server's own name in signed requests: the authority browsers dial, exactly as
+    /// JavaScript's `new URL(url).host` gives it (lowercase, with the port unless it is 443),
+    /// e.g. `party0.example.com:31416`. Every server of a deployment must have a different one,
+    /// since a request signed for one server is valid at any other with the same audience.
+    pub audience: String,
+    /// Coordinator only: `(client_cert_dir, client_credential_id_dir)`, see
+    /// `load_credential_id_index`. `None` binds every passkey by scanning the execution's
+    /// pre-registered identities.
+    pub client_credential_id_dirs: Option<(PathBuf, PathBuf)>,
+    pub limits: RpcServerLimits,
+}
+
+pub(crate) async fn start_browser_listener(
+    browser: &BrowserListener,
+    methods: Methods,
+) -> Result<RPCServerHandle, CoordinatorError> {
+    check_audience(&browser.audience).map_err(CoordinatorError::BindError)?;
+    stoffel_mpc_coordinator_shared::rpc::start_coord_browser_tls(
+        &browser.addr,
+        browser.port,
+        browser.cert_chain_pem.clone(),
+        browser.key_pem.clone(),
+        methods,
+        browser.limits,
+    )
+    .await
+}
+
+/// Refuses an audience no browser would sign, which would otherwise only show up as every
+/// request failing its signature check.
+fn check_audience(audience: &str) -> Result<(), String> {
+    let canonical = url::Url::parse(&format!("wss://{audience}/"))
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        });
+    if canonical.as_deref() == Some(audience) {
+        return Ok(());
+    }
+    Err(format!(
+        "invalid browser audience {audience:?}: expected the host[:port] browsers dial, as \
+         `new URL(url).host` gives it{}",
+        canonical.map_or_else(String::new, |canonical| format!(" ({canonical:?})"))
+    ))
+}
 
 #[derive(Clone, Debug, Deserialize)]
 struct SignedBrowserRequest {
+    /// The session signing key, as an uncompressed SEC1 point.
     public_key: Vec<u8>,
     /// Unix timestamp (seconds) the request was signed at - bounds how long
     /// it stays valid (see `NONCE_WINDOW_SECONDS`). Does not by itself
@@ -68,22 +153,14 @@ struct SignedBrowserRequest {
     nonce: Vec<u8>,
     signature: Vec<u8>,
     body: Vec<u8>,
-    /// `public_key` is a freshly-generated ephemeral key, not a registered
-    /// identity in its own right - this is what `authenticate` looks up in
-    /// `WebauthnBindings` to find which registered identity that ephemeral
-    /// key was authorized (via one WebAuthn ceremony) to act as. Always
-    /// required: a request with no session_token has no roster-checked
-    /// identity behind it at all, so `authenticate` never has a "the
-    /// signing key is the identity" fallback to reach for.
+    /// The token the bind returned, which `authenticate` resolves to the session's client
+    /// identity and execution. Always required.
     session_token: String,
 }
 
 /// One WebAuthn assertion (the response of a `navigator.credentials.get()`
 /// call), in the byte layout the browser client library sends: raw bytes
-/// exactly as the corresponding `AuthenticatorAssertionResponse` fields,
-/// with no base64 encoding needed over the JSON-RPC transport (`Vec<u8>`
-/// already round-trips as a plain byte array, same convention as
-/// `SignedBrowserRequest`'s other byte fields).
+/// exactly as the corresponding `AuthenticatorAssertionResponse` fields.
 #[derive(Clone, Debug, Deserialize)]
 struct WebauthnAssertion {
     authenticator_data: Vec<u8>,
@@ -93,154 +170,230 @@ struct WebauthnAssertion {
     signature: Vec<u8>,
 }
 
-/// Request body for `browser_bind_webauthn_identity` - see its handler for
-/// the full ceremony this authorizes.
+/// Request body for the coordinator's `browser_bind_webauthn_identity`.
 #[derive(Clone, Debug, Deserialize)]
 struct BindWebauthnIdentity {
     execution_id: ExecutionId,
     assertion: WebauthnAssertion,
     /// The freshly-generated, non-extractable ECDSA key that will sign
-    /// every subsequent `browser_*` request for this session.
+    /// every subsequent `browser_*` request and the masked inputs of this session.
     ecdsa_public_key: Vec<u8>,
     /// The freshly-generated, non-extractable ECDH key output shares will
-    /// be HPKE-encrypted to for this session.
+    /// be sealed to for this session.
     ecdh_public_key: Vec<u8>,
-    /// WebAuthn's `credential.rawId` - optional (older cached browser sessions predate
-    /// this field), used as a fast-path lookup key into `CoordinatorBrowserState`'s
-    /// `credential_id_index` before falling back to the roster scan. Empty means "no
-    /// index lookup, go straight to the scan," same as a genuinely absent field would.
+    /// WebAuthn's `credential.rawId`, a fast-path lookup key into the coordinator's
+    /// `credential_id_index` before it falls back to scanning the execution's identities.
+    /// Empty means "go straight to the scan".
     #[serde(default)]
     credential_id: Vec<u8>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-struct WebauthnBindingResponse {
-    session_token: String,
-    /// The registered identity the WebAuthn assertion resolved to - not
-    /// otherwise learnable by the browser client (it only knows its own
-    /// WebAuthn credential, not which roster entry it matched). Needed so
-    /// the same client can bind to each *node* it talks to directly too
-    /// (`browser_bind_webauthn_identity` on the node side, see
-    /// `BindWebauthnIdentityToNode`'s doc) - each node's `WebauthnBindings`
-    /// is independent of the coordinator's, and unlike the coordinator, a
-    /// node has no roster of its own to resolve this from a scan.
+/// Request body for a node's `browser_bind_webauthn_identity`. A node holds no admission
+/// roster of its own to scan, so the browser names the identity the coordinator's bind
+/// resolved; the node accepts it only if the assertion verifies against that exact key.
+#[derive(Clone, Debug, Deserialize)]
+struct BindWebauthnIdentityToNode {
+    execution_id: ExecutionId,
     client_identity: ClientIdentity,
+    assertion: WebauthnAssertion,
+    ecdsa_public_key: Vec<u8>,
+    ecdh_public_key: Vec<u8>,
+}
+
+/// Request body for `browser_bind_open_identity`, on the coordinator and on the nodes. A browser
+/// joining an open execution has no registered identity: its session ECDSA key is its identity,
+/// and `signature` (raw `r || s`, by that key, over `open_bind_challenge`) shows it holds the
+/// key. Only the coordinator reads `client_slots`, and requires it: it binds the lowest free one,
+/// exactly as `associate_client` does for a native client.
+#[derive(Clone, Debug, Deserialize)]
+struct BindOpenIdentity {
+    execution_id: ExecutionId,
+    ecdsa_public_key: Vec<u8>,
+    ecdh_public_key: Vec<u8>,
+    signature: Vec<u8>,
+    #[serde(default)]
+    client_slots: Option<ClientSlotRange>,
+}
+
+/// A bind's answer. `client_admission` is the slot the coordinator bound, which the browser
+/// needs to reserve and sign its inputs; a node's answer leaves it out.
+#[derive(Clone, Debug, Serialize)]
+struct BindingResponse {
+    session_token: String,
+    /// The identity the session acts as: the passkey's key, or the session key itself under
+    /// open admission. A browser names it when it binds to each node.
+    client_identity: ClientIdentity,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_admission: Option<ClientAdmission>,
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct WebauthnBinding {
-    pub(crate) client_identity: ClientIdentity,
-    pub(crate) ecdsa_public_key: Vec<u8>,
-    pub(crate) ecdh_public_key: Vec<u8>,
+struct BrowserSession {
+    client_identity: ClientIdentity,
+    ecdsa_public_key: Vec<u8>,
+    ecdh_public_key: Vec<u8>,
 }
 
-/// Session-scoped WebAuthn identity bindings - one WebAuthn ceremony (see
-/// `browser_bind_webauthn_identity`) authorizes a freshly-generated
-/// ephemeral key pair to act as a registered identity for every subsequent
-/// signed request that presents the returned `session_token`
-/// (`SignedBrowserRequest::session_token`, checked in `authenticate`).
-/// `by_token` is deliberately not scoped to one execution id: the bound
-/// identity itself is what's checked against each execution's own admitted
-/// roster downstream (`output_clients.contains`/`input_slot_client`,
-/// unchanged), so one binding is reusable across every execution the
-/// session subsequently interacts with. Scoped to this coordinator
-/// process's lifetime for now; an idle-timeout eviction policy is a
-/// reasonable future addition, not implemented yet.
-///
-/// `pub(crate)`, not private to this module: `CoordinatorRPCServerSharedBase`
-/// (in `lib.rs`) holds a `webauthn_bindings: Arc<Mutex<WebauthnBindings>>` -
-/// the *same* instance `coordinator_browser_methods` below populates - so
-/// that `send_output_shares`'s `resolve_output_encryption_key` can read a
-/// client's session-bound `ecdh_public_key` too. A party is a separate
-/// process from the coordinator (see that method's doc), so this can't be
-/// solved by just handing it a reference; the RPC method is what a party
-/// actually calls, but it needs somewhere shared to read from once it's on
-/// the coordinator side of that call.
 #[derive(Default)]
-pub(crate) struct WebauthnBindings {
-    by_token: HashMap<String, WebauthnBinding>,
-    /// Kept in sync with `by_token`, keyed by `(execution_id,
-    /// client_identity)` rather than identity alone - unlike `by_token`,
-    /// this one *is* execution-scoped, deliberately, and has to be: the
-    /// same registered identity can legitimately bind into several
-    /// different concurrently-running executions, each with its own
-    /// ephemeral ECDH key, and each execution's later output-encryption
-    /// lookup needs *its own* key back, not whichever execution that
-    /// identity happened to bind into most recently. (Keying by identity
-    /// alone here previously meant two elections sharing a voter could
-    /// silently steal each other's output-encryption target - the second
-    /// bind's key would overwrite the first's, and the first election
-    /// would go on to encrypt output for a key the voter's first tab never
-    /// held the private half of, breaking decryption client-side with a
-    /// generic WebCrypto `OperationError`.) A same-execution rebind (e.g.
-    /// after a tab close/reload, reusing the same cached ephemeral keys)
-    /// still just overwrites its own entry with an identical value, so
-    /// that case is unaffected.
-    by_execution_and_client_identity: HashMap<(ExecutionId, ClientIdentity), WebauthnBinding>,
+struct ClientSessions {
+    /// Oldest first.
+    sessions: Vec<BrowserSession>,
+    /// The signing key of the session whose masked inputs were accepted. Its encryption key is
+    /// the one outputs are sealed to, whatever is bound later.
+    submitting: Option<Vec<u8>>,
 }
 
-impl WebauthnBindings {
-    /// `execution_id` is `None` for the party-side call site specifically:
-    /// a party's own `WebauthnBindings` instance never has
-    /// `resolve_ecdh_public_key` called against it (only the coordinator's
-    /// does, via `resolve_output_encryption_key` - see the struct doc), so
-    /// there's nothing to scope there and no `ExecutionId` to thread
-    /// through `BindWebauthnIdentityToNode`'s wire format for it.
-    fn insert(&mut self, execution_id: Option<ExecutionId>, binding: WebauthnBinding) -> String {
+#[derive(Default)]
+struct SessionTable {
+    /// Each token acts for one execution only.
+    by_token: HashMap<String, (ExecutionId, BrowserSession)>,
+    by_client: HashMap<(ExecutionId, ClientIdentity), ClientSessions>,
+}
+
+impl SessionTable {
+    fn insert(&mut self, execution_id: ExecutionId, session: BrowserSession) -> String {
+        let client = self
+            .by_client
+            .entry((execution_id, session.client_identity.clone()))
+            .or_default();
+        client
+            .sessions
+            .retain(|bound| bound.ecdsa_public_key != session.ecdsa_public_key);
+        if client.sessions.len() >= MAX_SESSIONS_PER_CLIENT {
+            let submitting = client.submitting.clone();
+            if let Some(oldest) = client
+                .sessions
+                .iter()
+                .position(|bound| Some(&bound.ecdsa_public_key) != submitting.as_ref())
+            {
+                let forgotten = client.sessions.remove(oldest);
+                self.by_token.retain(|_, (bound_execution, bound)| {
+                    *bound_execution != execution_id
+                        || bound.ecdsa_public_key != forgotten.ecdsa_public_key
+                });
+            }
+        }
+        let client = self
+            .by_client
+            .get_mut(&(execution_id, session.client_identity.clone()))
+            .expect("inserted above");
+        client.sessions.push(session.clone());
         loop {
             let mut token_bytes = [0u8; 32];
             rand::rng().fill_bytes(&mut token_bytes);
             let token = URL_SAFE_NO_PAD.encode(token_bytes);
             if let Entry::Vacant(entry) = self.by_token.entry(token.clone()) {
-                if let Some(execution_id) = execution_id {
-                    self.by_execution_and_client_identity.insert(
-                        (execution_id, binding.client_identity.clone()),
-                        binding.clone(),
-                    );
-                }
-                entry.insert(binding);
+                entry.insert((execution_id, session));
                 return token;
             }
         }
     }
 
-    /// The session-bound ECDH public key output shares for `execution_id`
-    /// should be HPKE-encrypted to for `client_id`, if a WebAuthn binding
-    /// exists for that exact pair - see `resolve_output_encryption_key`'s
-    /// doc for the fallback when this returns `None`.
-    pub(crate) fn resolve_ecdh_public_key(
+    fn session(
         &self,
         execution_id: ExecutionId,
-        client_id: &ClientIdentity,
-    ) -> Option<Vec<u8>> {
-        self.by_execution_and_client_identity
-            .get(&(execution_id, client_id.clone()))
-            .map(|binding| binding.ecdh_public_key.clone())
+        client: &ClientIdentity,
+        ecdsa_public_key: &[u8],
+    ) -> Option<&BrowserSession> {
+        self.by_client
+            .get(&(execution_id, client.clone()))?
+            .sessions
+            .iter()
+            .find(|session| session.ecdsa_public_key == ecdsa_public_key)
     }
+}
 
-    fn get(&self, token: &str) -> Option<&WebauthnBinding> {
-        self.by_token.get(token)
-    }
+/// The browser sessions one process bound, per execution and client. The coordinator keeps one
+/// for its browser listener; every node keeps its own, filled only by its own browser listener,
+/// and hands it to its `OffChainCoordinatorClient` (`with_browser_sessions`), which checks
+/// browser submissions and seals browser outputs against it rather than trusting the coordinator.
+#[derive(Clone, Default)]
+pub struct BrowserSessions(Arc<Mutex<SessionTable>>);
 
-    /// Re-affirms `identity`'s output-encryption binding using the exact `WebauthnBinding`
-    /// already on file for the calling session's own token - called once a submission
-    /// actually succeeds, so a later still-legitimate rebind (before *its own* submission,
-    /// e.g. a different tab, or a reload in an environment where storage doesn't survive
-    /// it - see `browser_bind_webauthn_identity`'s already-submitted rejection) can never
-    /// retroactively move an already-submitted client's encryption target. Deliberately
-    /// doesn't touch `by_token` - no new session is being created here, this just
-    /// re-records which one already exists. Combined with that rejection, this is
-    /// guaranteed to be the last write `by_execution_and_client_identity` ever receives
-    /// for this identity in this execution.
-    pub(crate) fn pin_binding_from_token(
-        &mut self,
+impl BrowserSessions {
+    /// Whether this process bound `session_key` as a session of `client` in `execution_id`.
+    pub async fn is_bound(
+        &self,
         execution_id: ExecutionId,
-        session_token: &str,
+        client: &ClientIdentity,
+        session_key: &[u8],
+    ) -> bool {
+        self.0
+            .lock()
+            .await
+            .session(execution_id, client, session_key)
+            .is_some()
+    }
+
+    /// Records that the session `session_key` submitted `client`'s inputs, which fixes the key
+    /// `output_key` returns for good. A key this process never bound is ignored.
+    pub async fn pin_submitting_session(
+        &self,
+        execution_id: ExecutionId,
+        client: &ClientIdentity,
+        session_key: &[u8],
     ) {
-        if let Some(binding) = self.by_token.get(session_token).cloned() {
-            self.by_execution_and_client_identity
-                .insert((execution_id, binding.client_identity.clone()), binding);
+        let mut table = self.0.lock().await;
+        if table.session(execution_id, client, session_key).is_none() {
+            return;
         }
+        if let Some(sessions) = table.by_client.get_mut(&(execution_id, client.clone())) {
+            sessions.submitting = Some(session_key.to_vec());
+        }
+    }
+
+    /// The key to seal `client`'s outputs to: the encryption key of the session that submitted
+    /// its inputs, otherwise of the session bound last; `None` when this process bound no
+    /// session for it, as for a native client.
+    pub async fn output_key(
+        &self,
+        execution_id: ExecutionId,
+        client: &ClientIdentity,
+    ) -> Option<Vec<u8>> {
+        let table = self.0.lock().await;
+        let sessions = table.by_client.get(&(execution_id, client.clone()))?;
+        let session = match &sessions.submitting {
+            Some(submitting) => sessions
+                .sessions
+                .iter()
+                .find(|session| &session.ecdsa_public_key == submitting),
+            None => sessions.sessions.last(),
+        }?;
+        Some(session.ecdh_public_key.clone())
+    }
+
+    /// Forgets every session of `execution_id`, once it is over.
+    pub async fn forget_execution(&self, execution_id: ExecutionId) {
+        let mut table = self.0.lock().await;
+        table
+            .by_token
+            .retain(|_, (bound_execution, _)| *bound_execution != execution_id);
+        table
+            .by_client
+            .retain(|(bound_execution, _), _| *bound_execution != execution_id);
+    }
+
+    async fn insert(&self, execution_id: ExecutionId, session: BrowserSession) -> String {
+        self.0.lock().await.insert(execution_id, session)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn bind_for_test(
+        &self,
+        execution_id: ExecutionId,
+        client: &ClientIdentity,
+        ecdsa_public_key: &[u8],
+        ecdh_public_key: &[u8],
+    ) {
+        self.insert(
+            execution_id,
+            BrowserSession {
+                client_identity: client.clone(),
+                ecdsa_public_key: ecdsa_public_key.to_vec(),
+                ecdh_public_key: ecdh_public_key.to_vec(),
+            },
+        )
+        .await;
     }
 }
 
@@ -264,28 +417,42 @@ struct MaskRange {
     count: u64,
 }
 
+/// Body of `browser_submit_masked_inputs`: the client's whole admitted range, as
+/// `submit_masked_inputs` takes it. `signature` is raw `r || s` by the session key over
+/// `masked_inputs_signing_bytes`.
 #[derive(Clone, Debug, Deserialize)]
-struct MaskedInputBatch {
-    reserved_indices: Vec<u64>,
-    masked_inputs: Vec<Vec<u8>>,
+struct BrowserMaskedInputs {
+    first_index: u64,
+    masked_inputs: Vec<WireBytes>,
+    signature: Vec<u8>,
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct BrowserExecutionStatus {
     round: Round,
+    /// What `masked_inputs_signing_bytes` binds besides the inputs.
+    registration_nonce: RegistrationNonce,
+    client_index: u32,
     input_indices: Vec<u64>,
     total_inputs: u64,
     reserved_inputs: u64,
     submitted_inputs: u64,
+    /// Slots that take inputs.
     total_clients: u64,
     submitted_clients: u64,
     own_input_reserved: bool,
     own_input_submitted: bool,
+    /// Sealed output items received so far, one per node.
+    output_items: u64,
+    /// Whether `output_items` reached `2t + 1` (at most `n`), enough for either backend to
+    /// reconstruct when at most `t` nodes are faulty.
     output_ready: bool,
 }
 
 /// `(created, nonce)` pairs seen recently for one `(execution_id, identity)`.
 type SeenNonces = VecDeque<(u64, [u8; 16])>;
+const MAX_TRACKED_NONCES: usize = 65_536;
+const MAX_NONCES_PER_IDENTITY: usize = 4_096;
 
 /// Tracks recently-seen `(created, nonce)` pairs per `(execution_id,
 /// identity)`, within a sliding `NONCE_WINDOW_SECONDS` window - see the
@@ -314,14 +481,48 @@ impl NonceBook {
                 "request timestamp is outside the accepted window",
             ));
         }
+        // Sweep all keys, including executions that will never be requested
+        // again. Never evict a still-valid nonce to make room for a new one.
+        self.seen.retain(|_, entries| {
+            entries.retain(|(created, _)| now.saturating_sub(*created) <= NONCE_WINDOW_SECONDS);
+            !entries.is_empty()
+        });
+        if self.seen.values().map(VecDeque::len).sum::<usize>() >= MAX_TRACKED_NONCES {
+            return Err(auth_error("request nonce capacity exceeded"));
+        }
         let key = (execution_id, identity.clone());
         let entries = self.seen.entry(key).or_default();
         entries.retain(|(created, _)| now.saturating_sub(*created) <= NONCE_WINDOW_SECONDS);
         if entries.iter().any(|(_, seen_nonce)| *seen_nonce == nonce) {
             return Err(auth_error("request nonce was already used"));
         }
+        if entries.len() >= MAX_NONCES_PER_IDENTITY {
+            return Err(auth_error("identity request nonce capacity exceeded"));
+        }
         entries.push_back((created, nonce));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod nonce_budget_tests {
+    use super::*;
+
+    #[test]
+    fn nonce_budget_rejects_growth_without_evicting_replay_protection() {
+        let mut book = NonceBook::default();
+        let id = ExecutionId::from_bytes([1; 32]);
+        for value in 0..MAX_NONCES_PER_IDENTITY {
+            let mut nonce = [0; 16];
+            nonce[..8].copy_from_slice(&(value as u64).to_le_bytes());
+            book.accept(id, &vec![1], 1000, nonce, 1000).unwrap();
+        }
+        assert!(book.accept(id, &vec![1], 1000, [255; 16], 1000).is_err());
+        assert!(book.accept(id, &vec![1], 1000, [0; 16], 1000).is_err());
+        assert_eq!(book.seen[&(id, vec![1])].len(), MAX_NONCES_PER_IDENTITY);
+        let later = 1000 + NONCE_WINDOW_SECONDS + 1;
+        book.accept(id, &vec![2], later, [1; 16], later).unwrap();
+        assert!(!book.seen.contains_key(&(id, vec![1])));
     }
 }
 
@@ -329,7 +530,7 @@ impl NonceBook {
 /// by `client_identity` - 1:1 with the credential's own ID in this system,
 /// since each registration produces exactly one identity from exactly one
 /// credential), independently per process (coordinator and each party keep
-/// their own, matching `NonceBook`/`WebauthnBindings` - no shared trust
+/// their own, matching `NonceBook`/`BrowserSessions` - no shared trust
 /// dependency between them for this check either). Implements WebAuthn Level
 /// 3 §7.2 step 20 exactly: skip the check when both the new and stored counts
 /// are zero (covers authenticators - e.g. most synced/platform passkeys -
@@ -355,54 +556,6 @@ impl SignCounts {
         self.last_known.insert(identity.clone(), sign_count);
         Ok(())
     }
-}
-
-struct CoordinatorBrowserState {
-    coordinator: Arc<Mutex<CoordinatorRPCServerSharedBase>>,
-    nonces: Mutex<NonceBook>,
-    /// The *same* instance as `coordinator`'s own `webauthn_bindings` field
-    /// (an `Arc` clone, not a separate table) - see that field's doc.
-    bindings: Arc<Mutex<WebauthnBindings>>,
-    /// Checked on every successful WebAuthn bind, before `bindings.insert` -
-    /// see `SignCounts`'s doc.
-    sign_counts: Mutex<SignCounts>,
-    /// SHA-256 of the relying party ID (the site's own hostname) - checked
-    /// against `authenticatorData`'s `rpIdHash` on every WebAuthn bind.
-    rp_id_hash: [u8; 32],
-    /// Checked against `clientDataJSON.origin` on every WebAuthn bind.
-    origin: String,
-    /// Global, static credential-ID -> registered-public-key catalog, loaded once at
-    /// startup from files already synced to this coordinator (see `load_credential_id_index`).
-    /// Lets `browser_bind_webauthn_identity` look a claimed credential up directly instead
-    /// of scanning every roster-admitted candidate - see that handler for the roster
-    /// re-check this index's global (not per-execution) scope still requires.
-    credential_id_index: HashMap<Vec<u8>, ClientIdentity>,
-}
-
-struct NodeBrowserState {
-    node: Arc<Mutex<NodeRPCServerInternal>>,
-    nonces: Mutex<NonceBook>,
-    bindings: Mutex<WebauthnBindings>,
-    sign_counts: Mutex<SignCounts>,
-    rp_id_hash: [u8; 32],
-    origin: String,
-}
-
-/// Request body for a node's own `browser_bind_webauthn_identity`. Unlike
-/// the coordinator's version, a node has no independently-held admission
-/// roster to scan candidates from (`NodeRPCExecutionState` only tracks
-/// index-to-client assignments as they happen, not a roster known up
-/// front - see its doc). The browser already learned its own registered
-/// identity from the coordinator's own bind response, so it's supplied
-/// directly here - safely, since acceptance is still gated purely by the
-/// WebAuthn assertion actually verifying against this exact claimed key,
-/// not by trusting the claim itself.
-#[derive(Clone, Debug, Deserialize)]
-struct BindWebauthnIdentityToNode {
-    client_identity: ClientIdentity,
-    assertion: WebauthnAssertion,
-    ecdsa_public_key: Vec<u8>,
-    ecdh_public_key: Vec<u8>,
 }
 
 /// Loads the coordinator's global credential-ID -> registered-public-key catalog from two
@@ -449,41 +602,55 @@ fn load_credential_id_index(
     Ok(index)
 }
 
+struct CoordinatorBrowserState {
+    coordinator: Arc<tokio::sync::Mutex<CoordinatorRPCServerSharedBase>>,
+    nonces: Mutex<NonceBook>,
+    sessions: BrowserSessions,
+    /// Checked on every successful WebAuthn bind, before the session is recorded - see
+    /// `SignCounts`'s doc.
+    sign_counts: Mutex<SignCounts>,
+    /// SHA-256 of the relying party ID (the site's own hostname) - checked
+    /// against `authenticatorData`'s `rpIdHash` on every WebAuthn bind.
+    rp_id_hash: [u8; 32],
+    /// Checked against `clientDataJSON.origin` on every WebAuthn bind.
+    origin: String,
+    /// `BrowserListener::audience`: every signed request must name it.
+    audience: String,
+    /// Global credential-ID -> registered-public-key catalog, loaded once at startup (see
+    /// `load_credential_id_index`). A hit is still checked against the execution's own
+    /// identities before it counts.
+    credential_id_index: HashMap<Vec<u8>, ClientIdentity>,
+}
+
+struct NodeBrowserState {
+    node: Arc<tokio::sync::Mutex<NodeRPCServerInternal>>,
+    nonces: Mutex<NonceBook>,
+    sessions: BrowserSessions,
+    sign_counts: Mutex<SignCounts>,
+    rp_id_hash: [u8; 32],
+    origin: String,
+    audience: String,
+}
+
 /// Builds the coordinator-side browser methods (`browser_execution_status`, `browser_round`,
 /// `browser_reserve_mask_indices`, `browser_submit_masked_inputs`, `browser_output_shares`,
-/// `browser_bind_webauthn_identity`), bound to the same shared coordinator state the native mTLS
-/// transport uses. Pass the result to `stoffel_mpc_coordinator_shared::rpc::start_coord_browser_tls`.
+/// `browser_bind_webauthn_identity`, `browser_bind_open_identity`), bound to the same shared
+/// coordinator state the native mTLS transport uses.
 ///
-/// `rp_id` is the WebAuthn relying party ID - the site's own hostname, e.g. `vote.example.com`,
-/// exactly as it appears in the URL bar for every page that calls `navigator.credentials.get()`/
-/// `create()`. The expected origin (`clientDataJSON.origin`, e.g. `https://vote.example.com`) is
-/// derived from it as `https://{rp_id}`; pass a full custom origin string as `rp_id` is not
-/// sufficient for deployments needing a non-default port or scheme (not expected in practice,
-/// since WebAuthn requires a secure context - HTTPS - anyway).
-///
-/// `client_credential_id_dirs`, if given, is `(client_cert_dir, client_credential_id_dir)` -
-/// see `load_credential_id_index`. `None` (or any I/O error loading it) just falls back to an
-/// empty index, logged via `tracing::warn!` rather than failing startup - every bind still
-/// works via the existing roster scan either way.
-pub async fn coordinator_browser_methods(
-    coordinator: Arc<Mutex<CoordinatorRPCServerSharedBase>>,
-    rp_id: &str,
-    client_credential_id_dirs: Option<(&std::path::Path, &std::path::Path)>,
+/// A failure to load `browser.client_credential_id_dirs` is logged and leaves the index empty:
+/// every bind still works by scanning the execution's identities.
+pub(crate) fn coordinator_browser_methods(
+    coordinator: Arc<tokio::sync::Mutex<CoordinatorRPCServerSharedBase>>,
+    browser: &BrowserListener,
 ) -> Methods {
-    // Share `coordinator`'s own webauthn_bindings, not a fresh table - see
-    // CoordinatorRPCServerSharedBase::webauthn_bindings's doc for why: a
-    // party resolving a client's session-bound encryption key (via
-    // `resolve_output_encryption_key`) needs to see the exact same bindings
-    // this listener's `browser_bind_webauthn_identity` creates.
-    let bindings = coordinator.lock().await.webauthn_bindings.clone();
-    let credential_id_index = match client_credential_id_dirs {
+    let credential_id_index = match &browser.client_credential_id_dirs {
         Some((client_cert_dir, client_credential_id_dir)) => {
             match load_credential_id_index(client_cert_dir, client_credential_id_dir) {
                 Ok(index) => index,
                 Err(error) => {
                     tracing::warn!(
                         "failed to load the credential-ID index from {}: {error} - \
-                         falling back to the roster scan for every bind",
+                         falling back to the identity scan for every bind",
                         client_credential_id_dir.display(),
                     );
                     HashMap::new()
@@ -495,10 +662,11 @@ pub async fn coordinator_browser_methods(
     let state = Arc::new(CoordinatorBrowserState {
         coordinator,
         nonces: Mutex::new(NonceBook::default()),
-        bindings,
+        sessions: BrowserSessions::default(),
         sign_counts: Mutex::new(SignCounts::default()),
-        rp_id_hash: Sha256::digest(rp_id.as_bytes()).into(),
-        origin: format!("https://{rp_id}"),
+        rp_id_hash: Sha256::digest(browser.webauthn_rp_id.as_bytes()).into(),
+        origin: format!("https://{}", browser.webauthn_rp_id),
+        audience: browser.audience.clone(),
         credential_id_index,
     });
     let mut module = RpcModule::new(state);
@@ -508,40 +676,39 @@ pub async fn coordinator_browser_methods(
             "browser_execution_status",
             |params, state, _| async move {
                 let call: BrowserCall = params.one()?;
-                let identity = authenticate(
+                let (identity, _) = authenticate(
                     "browser_execution_status",
                     &call,
+                    &state.audience,
                     &state.nonces,
-                    &state.bindings,
+                    &state.sessions,
                 )
                 .await?;
-                state
-                    .coordinator
-                    .lock()
-                    .await
-                    .browser_execution_status(call.execution_id, &identity)
+                browser_execution_status(
+                    &*state.coordinator.lock().await,
+                    call.execution_id,
+                    &identity,
+                )
             },
         )
         .expect("method name is unique");
 
     // Intentionally unauthenticated, unlike every other browser_* method here - it
-    // returns only the coarse Round an execution is in (Idle/.../ProgramFinished), no
-    // per-client fields, no vote content. Anyone who already has the execution_id (e.g.
-    // from the vote link) has strictly more access elsewhere in this system's trust
-    // model already, so this doesn't grant a new privilege. Exists so a page with no
-    // WebAuthn-bound identity of its own (e.g. the operator's start.js) can still tell
-    // when an execution it started has finished. Confirmed unused by any current JS
-    // client before removing its auth requirement.
+    // returns only the coarse Round an execution is in, no per-client fields. Anyone who
+    // already has the execution_id (e.g. from the vote link) learns no more from it than the
+    // link already gives. Exists so a page with no bound identity of its own (e.g. the
+    // operator's start page) can still tell when an execution it started has finished.
     module
         .register_async_method::<RpcResult<Round>, _, _>(
             "browser_round",
             |params, state, _| async move {
                 let call: PublicRoundQuery = params.one()?;
-                state
-                    .coordinator
-                    .lock()
-                    .await
-                    .browser_round(call.execution_id)
+                let coordinator = state.coordinator.lock().await;
+                let execution = coordinator
+                    .executions
+                    .get(&call.execution_id)
+                    .ok_or_else(not_registered)?;
+                Ok(execution.round)
             },
         )
         .expect("method name is unique");
@@ -551,17 +718,21 @@ pub async fn coordinator_browser_methods(
             "browser_reserve_mask_indices",
             |params, state, _| async move {
                 let call: BrowserCall = params.one()?;
-                let identity = authenticate(
+                let (identity, _) = authenticate(
                     "browser_reserve_mask_indices",
                     &call,
+                    &state.audience,
                     &state.nonces,
-                    &state.bindings,
+                    &state.sessions,
                 )
                 .await?;
                 let indices: Vec<u64> = parse_body(&call.request.body)?;
-                CoordinatorRPCServerConnectionBase::new(state.coordinator.clone(), identity)
-                    .reserve_mask_indices(call.execution_id, indices)
-                    .await
+                CoordinatorRPCBaseServer::reserve_mask_indices(
+                    &CoordinatorRPCServerConnectionBase::new(state.coordinator.clone(), identity),
+                    call.execution_id,
+                    indices,
+                )
+                .await
             },
         )
         .expect("method name is unique");
@@ -571,98 +742,88 @@ pub async fn coordinator_browser_methods(
             "browser_submit_masked_inputs",
             |params, state, _| async move {
                 let call: BrowserCall = params.one()?;
-                let identity = authenticate(
+                let (identity, session_key) = authenticate(
                     "browser_submit_masked_inputs",
                     &call,
+                    &state.audience,
                     &state.nonces,
-                    &state.bindings,
+                    &state.sessions,
                 )
                 .await?;
-                let batch: MaskedInputBatch = parse_body(&call.request.body)?;
+                let body: BrowserMaskedInputs = parse_body(&call.request.body)?;
+                // WebCrypto signs `r || s`; submissions carry DER, as native clients sign them.
+                let signature = Signature::from_slice(&body.signature)
+                    .map_err(|_| rpc_error(BAD_BODY, "invalid P-256 signature"))?
+                    .to_der()
+                    .as_bytes()
+                    .to_vec();
                 CoordinatorRPCServerConnectionBase::new(state.coordinator.clone(), identity)
-                    .submit_masked_inputs(
+                    .submit_masked_inputs_signed(
                         call.execution_id,
-                        batch.masked_inputs,
-                        batch.reserved_indices,
+                        body.first_index,
+                        body.masked_inputs,
+                        signature,
+                        Some(session_key),
                     )
-                    .await?;
-                // Re-affirm this session's own binding as the output-encryption target now
-                // that it's the one that actually submitted - see WebauthnBindings::
-                // pin_binding_from_token's doc for why this has to happen here.
-                state
-                    .bindings
-                    .lock()
                     .await
-                    .pin_binding_from_token(call.execution_id, &call.request.session_token);
-                Ok(())
             },
         )
         .expect("method name is unique");
 
     module
-        .register_async_method::<RpcResult<Option<Vec<(Vec<u8>, Vec<u8>)>>>, _, _>(
+        .register_async_method::<RpcResult<Option<Vec<SealedOutputShares>>>, _, _>(
             "browser_output_shares",
             |params, state, _| async move {
                 let call: BrowserCall = params.one()?;
-                let identity = authenticate(
+                let (identity, _) = authenticate(
                     "browser_output_shares",
                     &call,
+                    &state.audience,
                     &state.nonces,
-                    &state.bindings,
+                    &state.sessions,
                 )
                 .await?;
-                state
-                    .coordinator
-                    .lock()
-                    .await
-                    .browser_output_shares(call.execution_id, &identity)
+                browser_output_shares(
+                    &*state.coordinator.lock().await,
+                    call.execution_id,
+                    &identity,
+                )
             },
         )
         .expect("method name is unique");
 
     module
-        .register_async_method::<RpcResult<WebauthnBindingResponse>, _, _>(
+        .register_async_method::<RpcResult<BindingResponse>, _, _>(
             "browser_bind_webauthn_identity",
             |params, state, _| async move {
                 let call: BindWebauthnIdentity = params.one()?;
-                let coordinator = state.coordinator.lock().await;
-                let execution = coordinator
-                    .executions
-                    .get(&call.execution_id)
-                    .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
+                // The identities this execution pre-registered: a passkey binds only to one of
+                // them, and only an assertion by that exact key verifies against it.
+                let candidates = {
+                    let coordinator = state.coordinator.lock().await;
+                    let execution = coordinator
+                        .executions
+                        .get(&call.execution_id)
+                        .ok_or_else(not_registered)?;
+                    if !matches!(
+                        execution.registration.request.admission,
+                        AdmissionPolicy::PreRegistered { .. }
+                    ) {
+                        return Err(auth_error(
+                            "this is an open-admission execution: bind with browser_bind_open_identity instead of a passkey",
+                        ));
+                    }
+                    execution
+                        .admissions
+                        .identities()
+                        .cloned()
+                        .collect::<HashSet<_>>()
+                };
 
-                // A WebAuthn assertion binds to one specific already-known credential - this
-                // is not a "try every roster entry" scan (that pattern is reserved for cases
-                // with no other way to establish which identity is claimed): the assertion's
-                // signature can only ever verify against the exact credential's public key,
-                // so trying a candidate that isn't it just fails verification harmlessly.
-                // Every distinct identity admitted anywhere in this execution's roster
-                // (input-assigned or output-authorized) is a legitimate candidate, since
-                // registration's own public key doubles as that identity's roster entry
-                // (see the design plan's §5) - exactly the same raw SEC1 bytes the native
-                // from_pkcs8 path already uses `ClientIdentity` for.
-                let candidates = execution
-                    .input_assignments
-                    .iter()
-                    .filter_map(|slot| execution.input_slot_client(slot))
-                    .chain(execution.output_clients.iter())
-                    .collect::<std::collections::HashSet<_>>();
-
-                let challenge = webauthn_bind_challenge(&call.ecdsa_public_key, &call.ecdh_public_key);
-
-                // Fast path: `credential_id_index` is a *global* catalog (every registered
-                // voter, across every execution), so a hit there still has to be re-checked
-                // against *this* execution's roster before it means anything - unlike a
-                // candidate found via the scan below, which is only ever drawn from the
-                // roster in the first place. Falls through to the full scan whenever this
-                // doesn't produce a match: an empty `call.credential_id` (older cached
-                // sessions predate that field), a credential not yet in the index (registered
-                // before this feature existed), an indexed key not on this roster, or an
-                // indexed key that's on the roster but whose assertion somehow doesn't verify.
-                // Captures (candidate, sign_count) together in one pass - the sign_count
-                // returned is specifically from the assertion that actually matched, not
-                // re-derived separately (verify_webauthn_assertion returns it on success -
-                // see SignCounts's doc for why it's checked below).
+                let challenge =
+                    webauthn_bind_challenge(&call.ecdsa_public_key, &call.ecdh_public_key);
+                // Fast path through the global index, re-checked against this execution's
+                // identities; otherwise scan them.
                 let indexed_match = (!call.credential_id.is_empty())
                     .then(|| state.credential_id_index.get(&call.credential_id))
                     .flatten()
@@ -678,11 +839,10 @@ pub async fn coordinator_browser_methods(
                         .ok()
                         .map(|sign_count| (candidate.clone(), sign_count))
                     });
-
                 let (client_identity, sign_count) = match indexed_match {
                     Some(found) => found,
                     None => candidates
-                        .into_iter()
+                        .iter()
                         .find_map(|candidate| {
                             verify_webauthn_assertion(
                                 &call.assertion,
@@ -694,50 +854,120 @@ pub async fn coordinator_browser_methods(
                             .ok()
                             .map(|sign_count| (candidate.clone(), sign_count))
                         })
-                        .ok_or_else(|| auth_error("WebAuthn assertion did not match any registered identity admitted for this execution"))?,
+                        .ok_or_else(|| {
+                            auth_error(
+                                "WebAuthn assertion did not match any identity pre-registered for this execution",
+                            )
+                        })?,
                 };
 
-                // A second full bind ceremony for an identity that has already submitted its
-                // input is exactly the scenario that silently overwrote the earlier session's
-                // output-encryption target (see the design plan) - the client whose keys ended
-                // up bound "last" isn't necessarily the one that actually submitted and is now
-                // waiting on the tally. A legitimate reload doesn't hit this at all: the client
-                // library skips this RPC call entirely when it already has a cached, valid
-                // binding (see stoffel-browser-client.js's bind()), so this only ever rejects a
-                // *second* real ceremony - and only once something would actually be unsafe to
-                // move, not merely "this identity has bound before."
-                let already_submitted = execution
-                    .input_assignments
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, slot)| {
-                        (execution.input_slot_client(slot) == Some(&client_identity)).then_some(index)
-                    })
-                    .any(|index| execution.masked_inputs[index].is_some());
-                if already_submitted {
-                    return Err(auth_error(
-                        "this identity has already submitted its input for this execution and cannot bind again",
-                    ));
+                // Once the identity has submitted, a further ceremony could only serve to bind
+                // keys that did not submit; refuse it rather than let it look accepted.
+                {
+                    let coordinator = state.coordinator.lock().await;
+                    let execution = coordinator
+                        .executions
+                        .get(&call.execution_id)
+                        .ok_or_else(not_registered)?;
+                    if execution
+                        .admissions
+                        .slot_of(&client_identity)
+                        .is_some_and(|slot| slot.submission.is_some())
+                    {
+                        return Err(auth_error(
+                            "this identity has already submitted its input for this execution and cannot bind again",
+                        ));
+                    }
                 }
-                drop(coordinator);
 
                 state
                     .sign_counts
                     .lock()
                     .await
                     .accept(&client_identity, sign_count)?;
-
-                let session_token = state.bindings.lock().await.insert(
-                    Some(call.execution_id),
-                    WebauthnBinding {
-                        client_identity: client_identity.clone(),
-                        ecdsa_public_key: call.ecdsa_public_key,
-                        ecdh_public_key: call.ecdh_public_key,
+                let client_admission = CoordinatorRPCBaseServer::associate_client(
+                    &CoordinatorRPCServerConnectionBase::new(
+                        state.coordinator.clone(),
+                        client_identity.clone(),
+                    ),
+                    call.execution_id,
+                    // The passkey's registration fixes the slot.
+                    AssociationRequest {
+                        slots: ClientSlotRange::ALL,
+                        pool: ClientPool::Required,
                     },
-                );
-                Ok(WebauthnBindingResponse {
+                )
+                .await?;
+                let session_token = state
+                    .sessions
+                    .insert(
+                        call.execution_id,
+                        BrowserSession {
+                            client_identity: client_identity.clone(),
+                            ecdsa_public_key: call.ecdsa_public_key,
+                            ecdh_public_key: call.ecdh_public_key,
+                        },
+                    )
+                    .await;
+                Ok(BindingResponse {
                     session_token,
                     client_identity,
+                    client_admission: Some(client_admission),
+                })
+            },
+        )
+        .expect("method name is unique");
+
+    // Open admission's browser counterpart of `associate_client`: the browser's session ECDSA
+    // key becomes its identity and takes a client slot. The signature only shows the caller
+    // holds the key it binds. Slot binding goes through `associate_client` itself, so it refuses
+    // pre-registered executions, a taken or missing slot, a full table and a closed association
+    // exactly as for a native client, and binding the last slot applies a held round transition.
+    module
+        .register_async_method::<RpcResult<BindingResponse>, _, _>(
+            "browser_bind_open_identity",
+            |params, state, _| async move {
+                let call: BindOpenIdentity = params.one()?;
+                let slots = call.client_slots.ok_or_else(|| {
+                    ErrorObjectOwned::owned(
+                        jsonrpsee::types::ErrorCode::InvalidParams.code(),
+                        "client_slots is required: the first and the last slot this client takes",
+                        None::<()>,
+                    )
+                })?;
+                let identity = verify_open_bind(
+                    call.execution_id,
+                    &call.ecdsa_public_key,
+                    &call.ecdh_public_key,
+                    &call.signature,
+                )?;
+                let client_admission = CoordinatorRPCBaseServer::associate_client(
+                    &CoordinatorRPCServerConnectionBase::new(
+                        state.coordinator.clone(),
+                        identity.clone(),
+                    ),
+                    call.execution_id,
+                    AssociationRequest {
+                        slots,
+                        pool: ClientPool::Required,
+                    },
+                )
+                .await?;
+                let session_token = state
+                    .sessions
+                    .insert(
+                        call.execution_id,
+                        BrowserSession {
+                            client_identity: identity.clone(),
+                            ecdsa_public_key: call.ecdsa_public_key,
+                            ecdh_public_key: call.ecdh_public_key,
+                        },
+                    )
+                    .await;
+                Ok(BindingResponse {
+                    session_token,
+                    client_identity: identity,
+                    client_admission: Some(client_admission),
                 })
             },
         )
@@ -747,17 +977,24 @@ pub async fn coordinator_browser_methods(
 }
 
 /// Builds the node-side browser methods (`browser_assigned_mask_shares`,
-/// `browser_bind_webauthn_identity`), bound to the same shared node state the native mTLS
-/// transport uses. Pass the result to `stoffel_mpc_coordinator_shared::rpc::start_coord_browser_tls`.
-/// `rp_id` - see `coordinator_browser_methods`'s doc; must be the same value passed there.
-pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str) -> Methods {
+/// `browser_bind_webauthn_identity`, `browser_bind_open_identity`), bound to the same shared node
+/// state the native mTLS transport uses. Every session they bind goes into `sessions`, which the
+/// node's own coordinator client checks browser submissions and seals browser outputs against.
+/// `browser.webauthn_rp_id` must be the value the coordinator's browser listener uses, and
+/// `browser.audience` this node's own.
+pub(crate) fn node_browser_methods(
+    node: Arc<tokio::sync::Mutex<NodeRPCServerInternal>>,
+    sessions: BrowserSessions,
+    browser: &BrowserListener,
+) -> Methods {
     let state = Arc::new(NodeBrowserState {
         node,
         nonces: Mutex::new(NonceBook::default()),
-        bindings: Mutex::new(WebauthnBindings::default()),
+        sessions,
         sign_counts: Mutex::new(SignCounts::default()),
-        rp_id_hash: Sha256::digest(rp_id.as_bytes()).into(),
-        origin: format!("https://{rp_id}"),
+        rp_id_hash: Sha256::digest(browser.webauthn_rp_id.as_bytes()).into(),
+        origin: format!("https://{}", browser.webauthn_rp_id),
+        audience: browser.audience.clone(),
     });
     let mut module = RpcModule::new(state);
 
@@ -766,11 +1003,12 @@ pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str
             "browser_assigned_mask_shares",
             |params, state, _| async move {
                 let call: BrowserCall = params.one()?;
-                let identity = authenticate(
+                let (identity, _) = authenticate(
                     "browser_assigned_mask_shares",
                     &call,
+                    &state.audience,
                     &state.nonces,
-                    &state.bindings,
+                    &state.sessions,
                 )
                 .await?;
                 let range: MaskRange = parse_body(&call.request.body)?;
@@ -779,7 +1017,7 @@ pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str
                     .lock()
                     .await
                     .execution_state(call.execution_id)
-                    .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
+                    .ok_or_else(not_registered)?;
                 let result = execution
                     .lock()
                     .await
@@ -791,10 +1029,19 @@ pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str
         .expect("method name is unique");
 
     module
-        .register_async_method::<RpcResult<WebauthnBindingResponse>, _, _>(
+        .register_async_method::<RpcResult<BindingResponse>, _, _>(
             "browser_bind_webauthn_identity",
             |params, state, _| async move {
                 let call: BindWebauthnIdentityToNode = params.one()?;
+                if state
+                    .node
+                    .lock()
+                    .await
+                    .execution_state(call.execution_id)
+                    .is_none()
+                {
+                    return Err(not_registered());
+                }
                 let challenge =
                     webauthn_bind_challenge(&call.ecdsa_public_key, &call.ecdh_public_key);
                 let sign_count = verify_webauthn_assertion(
@@ -812,19 +1059,65 @@ pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str
                     .lock()
                     .await
                     .accept(&call.client_identity, sign_count)?;
-                // None: a party's own WebauthnBindings never has resolve_ecdh_public_key
-                // called against it - see the struct's doc.
-                let session_token = state.bindings.lock().await.insert(
-                    None,
-                    WebauthnBinding {
-                        client_identity: call.client_identity.clone(),
-                        ecdsa_public_key: call.ecdsa_public_key,
-                        ecdh_public_key: call.ecdh_public_key,
-                    },
-                );
-                Ok(WebauthnBindingResponse {
+                let session_token = state
+                    .sessions
+                    .insert(
+                        call.execution_id,
+                        BrowserSession {
+                            client_identity: call.client_identity.clone(),
+                            ecdsa_public_key: call.ecdsa_public_key,
+                            ecdh_public_key: call.ecdh_public_key,
+                        },
+                    )
+                    .await;
+                Ok(BindingResponse {
                     session_token,
                     client_identity: call.client_identity,
+                    client_admission: None,
+                })
+            },
+        )
+        .expect("method name is unique");
+
+    // The node-side half of an open-admission browser bind. As for the WebAuthn bind above, no
+    // roster is checked here: `browser_assigned_mask_shares` serves a client only the mask
+    // shares assigned to its identity, and a submission is accepted only from a client the
+    // agreed admission set names.
+    module
+        .register_async_method::<RpcResult<BindingResponse>, _, _>(
+            "browser_bind_open_identity",
+            |params, state, _| async move {
+                let call: BindOpenIdentity = params.one()?;
+                if state
+                    .node
+                    .lock()
+                    .await
+                    .execution_state(call.execution_id)
+                    .is_none()
+                {
+                    return Err(not_registered());
+                }
+                let identity = verify_open_bind(
+                    call.execution_id,
+                    &call.ecdsa_public_key,
+                    &call.ecdh_public_key,
+                    &call.signature,
+                )?;
+                let session_token = state
+                    .sessions
+                    .insert(
+                        call.execution_id,
+                        BrowserSession {
+                            client_identity: identity.clone(),
+                            ecdsa_public_key: call.ecdsa_public_key,
+                            ecdh_public_key: call.ecdh_public_key,
+                        },
+                    )
+                    .await;
+                Ok(BindingResponse {
+                    session_token,
+                    client_identity: identity,
+                    client_admission: None,
                 })
             },
         )
@@ -833,139 +1126,126 @@ pub fn node_browser_methods(node: Arc<Mutex<NodeRPCServerInternal>>, rp_id: &str
     module.into()
 }
 
-impl CoordinatorRPCServerSharedBase {
-    fn browser_execution_status(
-        &self,
-        execution_id: ExecutionId,
-        client: &ClientIdentity,
-    ) -> RpcResult<BrowserExecutionStatus> {
-        let execution = self
-            .executions
-            .get(&execution_id)
-            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
-        let input_indices = execution
-            .input_assignments
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| {
-                (execution.input_slot_client(slot) == Some(client)).then_some(index as u64)
-            })
-            .collect::<Vec<_>>();
-        let authorized_for_output = execution.output_clients.contains(client);
-        if input_indices.is_empty() && !authorized_for_output {
-            return Err(rpc_error(
-                -32012,
-                "client is not assigned an input or authorized for output",
-            ));
-        }
-        let own_input_reserved = !input_indices.is_empty()
-            && input_indices
-                .iter()
-                .all(|index| execution.reserved_indices[*index as usize].as_ref() == Some(client));
-        let own_input_submitted = !input_indices.is_empty()
-            && input_indices
-                .iter()
-                .all(|index| execution.masked_inputs[*index as usize].is_some());
-        let output_share_count = execution
-            .output_shares
-            .keys()
-            .filter(|(candidate, _)| candidate == client)
-            .count();
-        let assigned_clients = execution
-            .input_assignments
-            .iter()
-            .filter_map(|slot| execution.input_slot_client(slot).cloned())
-            .collect::<std::collections::HashSet<_>>();
-        let submitted_clients = assigned_clients
-            .iter()
-            .filter(|candidate| {
-                execution
-                    .input_assignments
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, slot)| execution.input_slot_client(slot) == Some(*candidate))
-                    .all(|(index, _)| execution.masked_inputs[index].is_some())
-            })
-            .count() as u64;
-        Ok(BrowserExecutionStatus {
-            round: execution.round,
-            input_indices,
-            total_inputs: execution.registration.n_inputs,
-            reserved_inputs: execution
-                .reserved_indices
-                .iter()
-                .filter(|owner| owner.is_some())
-                .count() as u64,
-            submitted_inputs: execution
-                .masked_inputs
-                .iter()
-                .filter(|input| input.is_some())
-                .count() as u64,
-            total_clients: assigned_clients.len() as u64,
-            submitted_clients,
-            own_input_reserved,
-            own_input_submitted,
-            output_ready: authorized_for_output
-                && output_share_count >= execution.registration.min_output_shares as usize,
-        })
-    }
-
-    fn browser_round(&self, execution_id: ExecutionId) -> RpcResult<Round> {
-        self.executions
-            .get(&execution_id)
-            .map(|execution| execution.round)
-            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))
-    }
-
-    fn browser_output_shares(
-        &self,
-        execution_id: ExecutionId,
-        client: &ClientIdentity,
-    ) -> RpcResult<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
-        let execution = self
-            .executions
-            .get(&execution_id)
-            .ok_or_else(|| rpc_error(-32016, "execution is not registered"))?;
-        if !execution.output_clients.contains(client) {
-            return Err(rpc_error(-32012, "client is not authorized for output"));
-        }
-        let shares = execution
-            .output_shares
-            .iter()
-            .filter(|((candidate, _), _)| candidate == client)
-            .map(|(_, shares)| shares.clone())
-            .collect::<Vec<_>>();
-        if shares.len() < execution.registration.min_output_shares as usize {
-            return Ok(None);
-        }
-        Ok(Some(shares))
-    }
+/// How many sealed output items make an output ready: `2t + 1`, at most `n`.
+fn output_ready_items(coordinator: &CoordinatorRPCServerSharedBase) -> u64 {
+    (2 * coordinator.t + 1).min(coordinator.n)
 }
 
-/// Verifies a `SignedBrowserRequest` and resolves it to a `ClientIdentity`.
+fn browser_execution_status(
+    coordinator: &CoordinatorRPCServerSharedBase,
+    execution_id: ExecutionId,
+    client: &ClientIdentity,
+) -> RpcResult<BrowserExecutionStatus> {
+    let execution = coordinator
+        .executions
+        .get(&execution_id)
+        .ok_or_else(not_registered)?;
+    let slot = execution
+        .admissions
+        .slot_of(client)
+        .ok_or_else(|| rpc_error(NOT_ADMITTED, "client is not admitted to this execution"))?;
+    let input_indices = slot
+        .admission
+        .input_range
+        .map(|range| (range.start..range.end()).collect::<Vec<_>>())
+        .unwrap_or_default();
+
+    let mut total_inputs = 0;
+    let mut reserved_inputs = 0;
+    let mut submitted_inputs = 0;
+    let mut total_clients = 0;
+    let mut submitted_clients = 0;
+    for (index, spec) in execution
+        .registration
+        .request
+        .client_slots
+        .slots()
+        .iter()
+        .enumerate()
+    {
+        if spec.input_count == 0 {
+            continue;
+        }
+        total_inputs += spec.input_count;
+        total_clients += 1;
+        if let Some(bound) = execution.admissions.slot(ClientIndex(index as u32)) {
+            if bound.reserved {
+                reserved_inputs += spec.input_count;
+            }
+            if bound.submission.is_some() {
+                submitted_inputs += spec.input_count;
+                submitted_clients += 1;
+            }
+        }
+    }
+
+    let output_items = execution
+        .outputs
+        .get(&slot.admission.client_index)
+        .map_or(0, Vec::len) as u64;
+    let receives_output = matches!(slot.admission.output_rights, OutputRights::Receive { .. });
+    Ok(BrowserExecutionStatus {
+        round: execution.round,
+        registration_nonce: execution.registration_nonce,
+        client_index: slot.admission.client_index.0,
+        own_input_reserved: !input_indices.is_empty() && slot.reserved,
+        own_input_submitted: !input_indices.is_empty() && slot.submission.is_some(),
+        input_indices,
+        total_inputs,
+        reserved_inputs,
+        submitted_inputs,
+        total_clients,
+        submitted_clients,
+        output_items,
+        output_ready: receives_output && output_items >= output_ready_items(coordinator),
+    })
+}
+
+/// The client's sealed output items, one per node in arrival order, once `output_ready_items`
+/// of them arrived; `None` before. The browser opens each with its session's encryption key,
+/// checks each node's signature and reconstructs by node position, as a native client does.
+fn browser_output_shares(
+    coordinator: &CoordinatorRPCServerSharedBase,
+    execution_id: ExecutionId,
+    client: &ClientIdentity,
+) -> RpcResult<Option<Vec<SealedOutputShares>>> {
+    let execution = coordinator
+        .executions
+        .get(&execution_id)
+        .ok_or_else(not_registered)?;
+    let slot = execution
+        .admissions
+        .slot_of(client)
+        .ok_or_else(|| rpc_error(NOT_ADMITTED, "client is not admitted to this execution"))?;
+    if !matches!(slot.admission.output_rights, OutputRights::Receive { .. }) {
+        return Err(rpc_error(NOT_ADMITTED, "client has no output rights"));
+    }
+    let items = execution
+        .outputs
+        .get(&slot.admission.client_index)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if (items.len() as u64) < output_ready_items(coordinator) {
+        return Ok(None);
+    }
+    Ok(Some(items.iter().map(|item| (**item).clone()).collect()))
+}
+
+/// Verifies a `SignedBrowserRequest` and resolves it to the client identity and the session
+/// signing key that made it.
 ///
-/// `public_key` is always a freshly-generated ephemeral key, not an identity
-/// in its own right - `session_token` is looked up in `bindings` to find
-/// which registered identity that ephemeral key was authorized (via one
-/// WebAuthn ceremony - see `browser_bind_webauthn_identity`, which already
-/// checks the credential against the execution's roster) to act as; the
-/// signature verifies against the ephemeral `public_key`, but the *returned*
-/// identity is the bound registered one, not the ephemeral key itself -
-/// which is what lets this plug into the existing roster checks
-/// (`output_clients.contains`/`input_slot_client`) completely unchanged. A
-/// fabricated or unknown token is rejected by the `bindings.get` lookup
-/// below, before `NonceBook::accept` is ever reached - so nothing here
-/// allocates nonce-tracking state for an identity that hasn't already
-/// passed that roster check. The signed message additionally covers
-/// `session_token` itself, so a captured `{session_token, signature}` pair
-/// can't be replayed against a different request (created/nonce/body/method
-/// are already covered below - the token is folded in on top of that).
+/// `session_token` names one session of one execution; the request must be for that execution
+/// and signed by that session's key, naming this server as its `audience`. A fabricated or unknown token is rejected before
+/// `NonceBook::accept` is reached, so nothing here allocates nonce-tracking state for an
+/// identity no bind accepted. The signed message covers `session_token` itself, so a captured
+/// `{session_token, signature}` pair can't be replayed against a different request.
 async fn authenticate(
     method: &str,
     call: &BrowserCall,
+    audience: &str,
     nonces: &Mutex<NonceBook>,
-    bindings: &Mutex<WebauthnBindings>,
-) -> RpcResult<ClientIdentity> {
+    sessions: &BrowserSessions,
+) -> RpcResult<(ClientIdentity, Vec<u8>)> {
     let nonce: [u8; 16] = call
         .request
         .nonce
@@ -982,20 +1262,25 @@ async fn authenticate(
         call.request.created,
         &nonce,
         &call.request.body,
+        audience,
         &call.request.session_token,
     );
     key.verify(&message, &signature)
         .map_err(|_| auth_error("request signature did not verify"))?;
 
     let identity = {
-        let bindings = bindings.lock().await;
-        let binding = bindings
+        let table = sessions.0.lock().await;
+        let (execution_id, session) = table
+            .by_token
             .get(&call.request.session_token)
             .ok_or_else(|| auth_error("unknown or expired session token"))?;
-        if binding.ecdsa_public_key != call.request.public_key {
+        if *execution_id != call.execution_id {
+            return Err(auth_error("session token was bound for another execution"));
+        }
+        if session.ecdsa_public_key != call.request.public_key {
             return Err(auth_error("session token is not bound to this signing key"));
         }
-        binding.client_identity.clone()
+        session.client_identity.clone()
     };
 
     let now = SystemTime::now()
@@ -1009,7 +1294,11 @@ async fn authenticate(
         nonce,
         now,
     )?;
-    Ok(identity)
+    Ok((identity, call.request.public_key.clone()))
+}
+
+fn not_registered() -> ErrorObjectOwned {
+    rpc_error(NOT_REGISTERED, "execution is not registered")
 }
 
 fn authentication_message(
@@ -1018,14 +1307,19 @@ fn authentication_message(
     created: u64,
     nonce: &[u8; 16],
     body: &[u8],
+    audience: &str,
     session_token: &str,
 ) -> Vec<u8> {
     let body_hash = Sha256::digest(body);
+    // Hashed to a fixed length: the token is whatever text a server handed the browser, so a
+    // variable-length audience beside it would let that server shift the boundary between them.
+    let audience_hash = Sha256::digest(audience.as_bytes());
     let mut message = Vec::with_capacity(
         AUTH_DOMAIN.len()
             + method.len()
             + execution_id.as_bytes().len()
             + body_hash.len()
+            + audience_hash.len()
             + session_token.len()
             + 20,
     );
@@ -1037,6 +1331,7 @@ fn authentication_message(
     message.extend_from_slice(&created.to_le_bytes());
     message.extend_from_slice(nonce);
     message.extend_from_slice(&body_hash);
+    message.extend_from_slice(&audience_hash);
     message.extend_from_slice(session_token.as_bytes());
     message
 }
@@ -1131,6 +1426,50 @@ fn verify_webauthn_assertion(
     Ok(sign_count)
 }
 
+/// The message a browser signs with its session ECDSA key to bind that key as its own identity
+/// in an open-admission execution (`browser_bind_open_identity`). It commits to the execution,
+/// so a captured bind cannot be replayed to bind the same identity into a slot of another open
+/// execution, and to both session keys, so it cannot be replayed with a different ECDH key to
+/// redirect output encryption.
+fn open_bind_challenge(
+    execution_id: ExecutionId,
+    ecdsa_public_key: &[u8],
+    ecdh_public_key: &[u8],
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"stoffel-browser-open-bind-v1");
+    hasher.update(execution_id.as_bytes());
+    hasher.update(ecdsa_public_key);
+    hasher.update(ecdh_public_key);
+    hasher.finalize().into()
+}
+
+/// Checks an open-admission bind: `ecdsa_public_key` must be an uncompressed SEC1 P-256 point
+/// (what WebCrypto's `exportKey("raw")` produces, and the only form a party accepts as a client
+/// identity) and `signature` (raw `r || s`) must verify over `open_bind_challenge`. On success
+/// that key is the client's identity. This proves only that the caller holds the key; open
+/// admission does not authenticate who the caller is.
+fn verify_open_bind(
+    execution_id: ExecutionId,
+    ecdsa_public_key: &[u8],
+    ecdh_public_key: &[u8],
+    signature: &[u8],
+) -> RpcResult<ClientIdentity> {
+    if ecdsa_public_key.len() != 65 || ecdsa_public_key[0] != 0x04 {
+        return Err(auth_error(
+            "the session key must be an uncompressed P-256 public key",
+        ));
+    }
+    let key = VerifyingKey::from_sec1_bytes(ecdsa_public_key)
+        .map_err(|_| auth_error("invalid P-256 public key"))?;
+    let signature =
+        Signature::from_slice(signature).map_err(|_| auth_error("invalid P-256 signature"))?;
+    let challenge = open_bind_challenge(execution_id, ecdsa_public_key, ecdh_public_key);
+    key.verify(&challenge, &signature)
+        .map_err(|_| auth_error("bind signature did not verify against the session key"))?;
+    Ok(ecdsa_public_key.to_vec())
+}
+
 fn parse_body<T: DeserializeOwned>(body: &[u8]) -> RpcResult<T> {
     serde_json::from_slice(body)
         .map_err(|error| rpc_error(BAD_BODY, format!("invalid signed request body: {error}")))
@@ -1147,7 +1486,6 @@ fn rpc_error(code: i32, message: impl Into<String>) -> ErrorObjectOwned {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ExecutionRegistration, InputAssignment, InputClientRange};
     use p256::ecdsa::{signature::Signer, SigningKey};
 
     fn execution_id() -> ExecutionId {
@@ -1155,6 +1493,7 @@ mod tests {
     }
 
     const TEST_RP_ID: &str = "vote.example.com";
+    const TEST_AUDIENCE: &str = "party1.example.com:31416";
     const TEST_ORIGIN: &str = "https://vote.example.com";
 
     fn test_rp_id_hash() -> [u8; 32] {
@@ -1239,6 +1578,7 @@ mod tests {
             TEST_CREATED,
             &test_nonce(1),
             b"body",
+            TEST_AUDIENCE,
             "tok-a",
         );
         // Changing any one of created/nonce/session_token must change the
@@ -1252,6 +1592,7 @@ mod tests {
                 TEST_CREATED + 1,
                 &test_nonce(1),
                 b"body",
+                TEST_AUDIENCE,
                 "tok-a",
             )
         );
@@ -1263,6 +1604,7 @@ mod tests {
                 TEST_CREATED,
                 &test_nonce(2),
                 b"body",
+                TEST_AUDIENCE,
                 "tok-a",
             )
         );
@@ -1274,6 +1616,7 @@ mod tests {
                 TEST_CREATED,
                 &test_nonce(1),
                 b"body",
+                TEST_AUDIENCE,
                 "tok-b",
             )
         );
@@ -1283,10 +1626,16 @@ mod tests {
             TEST_CREATED,
             &test_nonce(1),
             b"body",
+            TEST_AUDIENCE,
             "tok-a",
         );
         assert_eq!(base, base_again);
         assert!(base.ends_with(b"tok-a"));
+        // The layout a browser client builds: ... || sha256(body) || sha256(audience) || token.
+        let mut tail = Sha256::digest(b"body").to_vec();
+        tail.extend_from_slice(&Sha256::digest(TEST_AUDIENCE.as_bytes()));
+        tail.extend_from_slice(b"tok-a");
+        assert!(base.ends_with(&tail));
     }
 
     #[test]
@@ -1542,209 +1891,6 @@ mod tests {
             .as_secs()
     }
 
-    #[tokio::test]
-    async fn authenticate_resolves_the_bound_identity_for_a_session_token() {
-        let signing_key = test_signing_key();
-        let ecdsa_public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let stable_identity: ClientIdentity = vec![42];
-        let mut bindings = WebauthnBindings::default();
-        let token = bindings.insert(
-            Some(execution_id()),
-            WebauthnBinding {
-                client_identity: stable_identity.clone(),
-                ecdsa_public_key: ecdsa_public_key.clone(),
-                ecdh_public_key: vec![7],
-            },
-        );
-        let bindings = Mutex::new(bindings);
-        let nonces = Mutex::new(NonceBook::default());
-
-        let created = current_unix_time();
-        let message = authentication_message(
-            "browser_round",
-            execution_id(),
-            created,
-            &test_nonce(1),
-            b"",
-            &token,
-        );
-        let signature: Signature = signing_key.sign(&message);
-        let call = BrowserCall {
-            execution_id: execution_id(),
-            request: SignedBrowserRequest {
-                public_key: ecdsa_public_key,
-                created,
-                nonce: test_nonce(1).to_vec(),
-                signature: signature.to_bytes().to_vec(),
-                body: Vec::new(),
-                session_token: token,
-            },
-        };
-
-        let resolved = authenticate("browser_round", &call, &nonces, &bindings)
-            .await
-            .expect("valid session-bound request");
-        assert_eq!(resolved, stable_identity);
-    }
-
-    #[tokio::test]
-    async fn authenticate_rejects_a_signing_key_that_does_not_match_the_bound_token() {
-        let bound_key = test_signing_key();
-        let bound_public_key = VerifyingKey::from(&bound_key).to_sec1_bytes().to_vec();
-        let attacker_key = SigningKey::from_bytes(&[13u8; 32].into()).unwrap();
-        let attacker_public_key = VerifyingKey::from(&attacker_key).to_sec1_bytes().to_vec();
-
-        let mut bindings = WebauthnBindings::default();
-        let token = bindings.insert(
-            Some(execution_id()),
-            WebauthnBinding {
-                client_identity: vec![42],
-                ecdsa_public_key: bound_public_key,
-                ecdh_public_key: vec![7],
-            },
-        );
-        let bindings = Mutex::new(bindings);
-        let nonces = Mutex::new(NonceBook::default());
-
-        // Attacker holds a valid key of their own and signs correctly with
-        // it, but presents someone else's session_token - the mismatch
-        // between the bound key and the actual signer must be caught.
-        let created = current_unix_time();
-        let message = authentication_message(
-            "browser_round",
-            execution_id(),
-            created,
-            &test_nonce(1),
-            b"",
-            &token,
-        );
-        let signature: Signature = attacker_key.sign(&message);
-        let call = BrowserCall {
-            execution_id: execution_id(),
-            request: SignedBrowserRequest {
-                public_key: attacker_public_key,
-                created,
-                nonce: test_nonce(1).to_vec(),
-                signature: signature.to_bytes().to_vec(),
-                body: Vec::new(),
-                session_token: token,
-            },
-        };
-
-        assert!(authenticate("browser_round", &call, &nonces, &bindings)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn authenticate_rejects_a_request_with_an_unknown_session_token() {
-        let signing_key = test_signing_key();
-        let public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let bindings = Mutex::new(WebauthnBindings::default());
-        let nonces = Mutex::new(NonceBook::default());
-
-        // A fabricated token, never issued by a real bind ceremony - this is
-        // the only route into `authenticate` that doesn't already imply the
-        // execution's roster check passed, so it must be rejected before
-        // `NonceBook::accept` is ever reached.
-        let fabricated_token = "not-a-real-session-token".to_string();
-        let created = current_unix_time();
-        let message = authentication_message(
-            "browser_round",
-            execution_id(),
-            created,
-            &test_nonce(1),
-            b"",
-            &fabricated_token,
-        );
-        let signature: Signature = signing_key.sign(&message);
-        let call = BrowserCall {
-            execution_id: execution_id(),
-            request: SignedBrowserRequest {
-                public_key,
-                created,
-                nonce: test_nonce(1).to_vec(),
-                signature: signature.to_bytes().to_vec(),
-                body: Vec::new(),
-                session_token: fabricated_token,
-            },
-        };
-
-        assert!(authenticate("browser_round", &call, &nonces, &bindings)
-            .await
-            .is_err());
-    }
-
-    #[tokio::test]
-    async fn authenticate_rejects_a_nonce_of_the_wrong_length() {
-        let signing_key = test_signing_key();
-        let ecdsa_public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let mut bindings = WebauthnBindings::default();
-        let token = bindings.insert(
-            Some(execution_id()),
-            WebauthnBinding {
-                client_identity: vec![42],
-                ecdsa_public_key: ecdsa_public_key.clone(),
-                ecdh_public_key: vec![7],
-            },
-        );
-        let bindings = Mutex::new(bindings);
-        let nonces = Mutex::new(NonceBook::default());
-
-        let call = BrowserCall {
-            execution_id: execution_id(),
-            request: SignedBrowserRequest {
-                public_key: ecdsa_public_key,
-                created: current_unix_time(),
-                nonce: vec![1, 2, 3], // not 16 bytes
-                signature: vec![0; 64],
-                body: Vec::new(),
-                session_token: token,
-            },
-        };
-
-        assert!(authenticate("browser_round", &call, &nonces, &bindings)
-            .await
-            .is_err());
-    }
-
-    fn coordinator_with_two_browser_clients(
-        client_a: ClientIdentity,
-        client_b: ClientIdentity,
-    ) -> CoordinatorRPCServerSharedBase {
-        let mut coordinator =
-            CoordinatorRPCServerSharedBase::new(3, 1, vec![vec![10], vec![11], vec![12]])
-                .expect("valid topology");
-        coordinator
-            .register_execution(ExecutionRegistration {
-                execution_id: execution_id(),
-                program_hash: [9; 32],
-                n_inputs: 2,
-                output_clients: vec![client_a.clone(), client_b.clone()],
-                input_assignment: InputAssignment {
-                    clients: vec![client_a, client_b],
-                    ranges: vec![
-                        InputClientRange {
-                            client_index: 0,
-                            count: 1,
-                        },
-                        InputClientRange {
-                            client_index: 1,
-                            count: 1,
-                        },
-                    ],
-                },
-                min_output_shares: 3,
-            })
-            .expect("register execution");
-        coordinator
-            .executions
-            .get_mut(&execution_id())
-            .expect("execution")
-            .round = Round::InputMaskReservation;
-        coordinator
-    }
-
     #[test]
     fn request_nonces_are_independent_between_executions() {
         let identity = vec![20];
@@ -1866,57 +2012,376 @@ mod tests {
             .expect("nonce reused only after its window has fully elapsed");
     }
 
-    #[tokio::test]
-    async fn two_browser_clients_are_bound_to_distinct_input_slots() {
-        let client_a = vec![20];
-        let client_b = vec![21];
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            client_a.clone(),
-            client_b.clone(),
-        )));
+    // ---- Sessions and requests ----
 
-        let a = CoordinatorRPCServerConnectionBase::new(shared.clone(), client_a.clone());
-        let b = CoordinatorRPCServerConnectionBase::new(shared.clone(), client_b.clone());
-        assert!(a
-            .reserve_mask_indices(execution_id(), vec![1])
-            .await
-            .is_err());
-        a.reserve_mask_indices(execution_id(), vec![0])
-            .await
-            .expect("Client A reserves its slot");
-        b.reserve_mask_indices(execution_id(), vec![1])
-            .await
-            .expect("Client B reserves its slot");
-
-        let coordinator = shared.lock().await;
-        let a_status = coordinator
-            .browser_execution_status(execution_id(), &client_a)
-            .expect("Client A status");
-        let b_status = coordinator
-            .browser_execution_status(execution_id(), &client_b)
-            .expect("Client B status");
-        assert_eq!(a_status.input_indices, vec![0]);
-        assert_eq!(b_status.input_indices, vec![1]);
-        assert_eq!(a_status.reserved_inputs, 2);
-        assert!(a_status.own_input_reserved);
-        assert!(b_status.own_input_reserved);
-        assert!(coordinator
-            .browser_execution_status(execution_id(), &vec![99])
-            .is_err());
+    /// An uncompressed SEC1 public key, the form WebCrypto's `exportKey("raw")` produces.
+    fn uncompressed_public_key(signing_key: &SigningKey) -> Vec<u8> {
+        VerifyingKey::from(signing_key)
+            .to_encoded_point(false)
+            .as_bytes()
+            .to_vec()
     }
 
-    /// Builds the params jsonrpsee's `Methods::call` needs for
-    /// `browser_bind_webauthn_identity`, matching the browser client's own wire shape
-    /// exactly (see `BindWebauthnIdentity`/`WebauthnAssertion`) - constructed as raw JSON
-    /// since neither struct derives `Serialize` (they're wire-*input* types only).
-    fn bind_params(
-        assertion: &WebauthnAssertion,
-        ecdsa_public_key: &[u8],
-        ecdh_public_key: &[u8],
-        credential_id: &[u8],
+    fn session(identity: &[u8], ecdsa: &[u8], ecdh: &[u8]) -> BrowserSession {
+        BrowserSession {
+            client_identity: identity.to_vec(),
+            ecdsa_public_key: ecdsa.to_vec(),
+            ecdh_public_key: ecdh.to_vec(),
+        }
+    }
+
+    /// A `BrowserCall` for `method` to the server `TEST_AUDIENCE`, signed by `key` the way the
+    /// browser client signs it.
+    fn signed_call(
+        method: &str,
+        execution_id: ExecutionId,
+        key: &SigningKey,
+        session_token: &str,
+        body: &serde_json::Value,
     ) -> serde_json::Value {
+        signed_call_to(
+            TEST_AUDIENCE,
+            method,
+            execution_id,
+            key,
+            session_token,
+            body,
+        )
+    }
+
+    fn signed_call_to(
+        audience: &str,
+        method: &str,
+        execution_id: ExecutionId,
+        key: &SigningKey,
+        session_token: &str,
+        body: &serde_json::Value,
+    ) -> serde_json::Value {
+        let body = serde_json::to_vec(body).unwrap();
+        let created = current_unix_time();
+        let mut nonce = [0u8; 16];
+        rand::rng().fill_bytes(&mut nonce);
+        let message = authentication_message(
+            method,
+            execution_id,
+            created,
+            &nonce,
+            &body,
+            audience,
+            session_token,
+        );
+        let signature: Signature = key.sign(&message);
         serde_json::json!({
-            "execution_id": execution_id().as_bytes(),
+            "execution_id": execution_id,
+            "request": {
+                "public_key": uncompressed_public_key(key),
+                "created": created,
+                "nonce": nonce.to_vec(),
+                "signature": signature.to_bytes().to_vec(),
+                "body": body,
+                "session_token": session_token,
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn authenticate_resolves_the_bound_identity_and_session_key() {
+        let key = test_signing_key();
+        let sessions = BrowserSessions::default();
+        let token = sessions
+            .insert(
+                execution_id(),
+                session(&[42], &uncompressed_public_key(&key), &[7]),
+            )
+            .await;
+        let call: BrowserCall = serde_json::from_value(signed_call(
+            "browser_round",
+            execution_id(),
+            &key,
+            &token,
+            &serde_json::json!(null),
+        ))
+        .unwrap();
+        let nonces = Mutex::new(NonceBook::default());
+        let (identity, session_key) =
+            authenticate("browser_round", &call, TEST_AUDIENCE, &nonces, &sessions)
+                .await
+                .expect("valid session-bound request");
+        assert_eq!(identity, vec![42]);
+        assert_eq!(session_key, uncompressed_public_key(&key));
+        assert!(
+            authenticate("browser_round", &call, TEST_AUDIENCE, &nonces, &sessions)
+                .await
+                .is_err(),
+            "the same request again is a replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn authenticate_rejects_another_key_another_execution_and_unknown_tokens() {
+        let key = test_signing_key();
+        let attacker = SigningKey::from_bytes(&[13u8; 32].into()).unwrap();
+        let sessions = BrowserSessions::default();
+        let token = sessions
+            .insert(
+                execution_id(),
+                session(&[42], &uncompressed_public_key(&key), &[7]),
+            )
+            .await;
+        let nonces = Mutex::new(NonceBook::default());
+        let body = serde_json::json!(null);
+
+        for (label, call) in [
+            (
+                "a key the token is not bound to",
+                signed_call("browser_round", execution_id(), &attacker, &token, &body),
+            ),
+            (
+                "another execution",
+                signed_call(
+                    "browser_round",
+                    ExecutionId::from_bytes([8; 32]),
+                    &key,
+                    &token,
+                    &body,
+                ),
+            ),
+            (
+                "an unknown token",
+                signed_call("browser_round", execution_id(), &key, "fabricated", &body),
+            ),
+        ] {
+            let call: BrowserCall = serde_json::from_value(call).unwrap();
+            assert!(
+                authenticate("browser_round", &call, TEST_AUDIENCE, &nonces, &sessions)
+                    .await
+                    .is_err(),
+                "{label} must be refused"
+            );
+        }
+
+        let mut short_nonce: BrowserCall = serde_json::from_value(signed_call(
+            "browser_round",
+            execution_id(),
+            &key,
+            &token,
+            &body,
+        ))
+        .unwrap();
+        short_nonce.request.nonce = vec![1, 2, 3];
+        assert!(authenticate(
+            "browser_round",
+            &short_nonce,
+            TEST_AUDIENCE,
+            &nonces,
+            &sessions
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn sessions_pin_the_submitting_key_and_are_scoped_per_execution() {
+        let sessions = BrowserSessions::default();
+        let other_execution = ExecutionId::from_bytes([8; 32]);
+        sessions
+            .insert(execution_id(), session(&[1], b"ecdsa-a", b"ecdh-a"))
+            .await;
+        sessions
+            .insert(execution_id(), session(&[1], b"ecdsa-b", b"ecdh-b"))
+            .await;
+        sessions
+            .insert(other_execution, session(&[1], b"ecdsa-c", b"ecdh-c"))
+            .await;
+
+        assert!(
+            sessions
+                .is_bound(execution_id(), &vec![1], b"ecdsa-a")
+                .await
+        );
+        assert!(
+            !sessions
+                .is_bound(execution_id(), &vec![1], b"ecdsa-c")
+                .await
+        );
+        assert!(
+            !sessions
+                .is_bound(execution_id(), &vec![2], b"ecdsa-a")
+                .await
+        );
+        assert_eq!(
+            sessions.output_key(execution_id(), &vec![1]).await,
+            Some(b"ecdh-b".to_vec()),
+            "before any submission, the session bound last"
+        );
+        assert_eq!(
+            sessions.output_key(other_execution, &vec![1]).await,
+            Some(b"ecdh-c".to_vec())
+        );
+
+        sessions
+            .pin_submitting_session(execution_id(), &vec![1], b"ecdsa-a")
+            .await;
+        sessions
+            .insert(execution_id(), session(&[1], b"ecdsa-d", b"ecdh-d"))
+            .await;
+        assert_eq!(
+            sessions.output_key(execution_id(), &vec![1]).await,
+            Some(b"ecdh-a".to_vec()),
+            "a later bind cannot move the submitting session's output key"
+        );
+        sessions
+            .pin_submitting_session(execution_id(), &vec![1], b"never-bound")
+            .await;
+        assert_eq!(
+            sessions.output_key(execution_id(), &vec![1]).await,
+            Some(b"ecdh-a".to_vec())
+        );
+        assert_eq!(sessions.output_key(execution_id(), &vec![2]).await, None);
+
+        sessions.forget_execution(execution_id()).await;
+        assert!(
+            !sessions
+                .is_bound(execution_id(), &vec![1], b"ecdsa-a")
+                .await
+        );
+        assert!(
+            sessions
+                .is_bound(other_execution, &vec![1], b"ecdsa-c")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn sessions_per_client_are_bounded_but_keep_the_submitting_one() {
+        let sessions = BrowserSessions::default();
+        sessions
+            .insert(execution_id(), session(&[1], b"first", b"ecdh-first"))
+            .await;
+        sessions
+            .pin_submitting_session(execution_id(), &vec![1], b"first")
+            .await;
+        for index in 0..2 * MAX_SESSIONS_PER_CLIENT {
+            sessions
+                .insert(
+                    execution_id(),
+                    session(&[1], format!("key-{index}").as_bytes(), b"ecdh"),
+                )
+                .await;
+        }
+        let table = sessions.0.lock().await;
+        let client = &table.by_client[&(execution_id(), vec![1])];
+        assert_eq!(client.sessions.len(), MAX_SESSIONS_PER_CLIENT);
+        assert!(client
+            .sessions
+            .iter()
+            .any(|session| session.ecdsa_public_key == b"first"));
+        assert_eq!(
+            table.by_token.len(),
+            MAX_SESSIONS_PER_CLIENT,
+            "a forgotten session's token stops working"
+        );
+    }
+
+    // ---- The coordinator's browser methods ----
+
+    use crate::{ExecutionRequest, WireBytes};
+    use stoffel_mpc_coordinator_shared::{
+        masked_inputs_signing_bytes, self_signed_certs, verify_identity_signature, ClientSlotSpec,
+        ClientSlotTable, ExecutionDeadlines, NodeCertificateDer, NodeRoster, PreRegisteredClient,
+        SpkiDer, UnixSeconds,
+    };
+
+    fn browser_listener() -> BrowserListener {
+        BrowserListener {
+            addr: "127.0.0.1".to_string(),
+            port: 0,
+            cert_chain_pem: Vec::new(),
+            key_pem: Vec::new(),
+            webauthn_rp_id: TEST_RP_ID.to_string(),
+            audience: TEST_AUDIENCE.to_string(),
+            client_credential_id_dirs: None,
+            limits: RpcServerLimits::default(),
+        }
+    }
+
+    fn voter_slots(count: usize) -> Vec<ClientSlotSpec> {
+        vec![
+            ClientSlotSpec {
+                input_count: 1,
+                output_count: 1,
+            };
+            count
+        ]
+    }
+
+    /// A coordinator over a four-node (`t = 1`) roster serving one execution under `admission`.
+    fn coordinator(
+        slots: Vec<ClientSlotSpec>,
+        admission: AdmissionPolicy,
+    ) -> Arc<Mutex<CoordinatorRPCServerSharedBase>> {
+        let nodes = (0..4)
+            .map(|_| {
+                NodeCertificateDer::from_der(self_signed_certs::server_cert().cert.der().to_vec())
+            })
+            .collect();
+        let served = self_signed_certs::server_cert();
+        let mut state = CoordinatorRPCServerSharedBase::new(
+            NodeRoster::new(1, nodes).unwrap(),
+            SpkiDer::from_certificate_der(served.cert.der()).unwrap(),
+        );
+        let now = UnixSeconds::now().0;
+        let deadlines = matches!(admission, AdmissionPolicy::Open).then_some(ExecutionDeadlines {
+            association: UnixSeconds(now + 600),
+            input: UnixSeconds(now + 1200),
+        });
+        state
+            .register_execution_at(
+                execution_id(),
+                ExecutionRequest {
+                    direct_inputs: None,
+                    storage: None,
+                    optional_clients: None,
+                    program_hash: [1; 32],
+                    entry: "main".to_string(),
+                    client_slots: ClientSlotTable::new(slots),
+                    admission,
+                    deadlines,
+                },
+            )
+            .unwrap();
+        Arc::new(Mutex::new(state))
+    }
+
+    /// A valid client identity other than the test's own keys.
+    fn other_identity() -> Vec<u8> {
+        uncompressed_public_key(&SigningKey::from_bytes(&[31u8; 32].into()).unwrap())
+    }
+
+    fn pre_registered(identities: &[Vec<u8>]) -> AdmissionPolicy {
+        AdmissionPolicy::PreRegistered {
+            clients: identities
+                .iter()
+                .enumerate()
+                .map(|(slot, identity)| PreRegisteredClient {
+                    pool: Default::default(),
+                    identity: identity.clone(),
+                    client_slot: ClientIndex(slot as u32),
+                })
+                .collect(),
+        }
+    }
+
+    fn webauthn_bind_params(
+        passkey: &SigningKey,
+        session: &SigningKey,
+        ecdh_public_key: &[u8],
+    ) -> serde_json::Value {
+        let ecdsa_public_key = uncompressed_public_key(session);
+        let challenge = webauthn_bind_challenge(&ecdsa_public_key, ecdh_public_key);
+        let assertion = make_assertion(passkey, &challenge);
+        serde_json::json!({
+            "execution_id": execution_id(),
             "assertion": {
                 "authenticator_data": assertion.authenticator_data,
                 "client_data_json": assertion.client_data_json,
@@ -1924,425 +2389,462 @@ mod tests {
             },
             "ecdsa_public_key": ecdsa_public_key,
             "ecdh_public_key": ecdh_public_key,
-            "credential_id": credential_id,
         })
     }
 
-    #[tokio::test]
-    async fn bind_uses_the_credential_id_index_for_an_on_roster_identity() {
-        let signing_key = test_signing_key();
-        let on_roster_public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            on_roster_public_key.clone(),
-            vec![21],
-        )));
+    /// `browser_bind_open_identity` params, signed the way the browser client signs them.
+    fn open_bind_params(
+        signing_key: &SigningKey,
+        ecdh_public_key: &[u8],
+        client_slots: Option<ClientSlotRange>,
+    ) -> serde_json::Value {
+        let ecdsa_public_key = uncompressed_public_key(signing_key);
+        let challenge = open_bind_challenge(execution_id(), &ecdsa_public_key, ecdh_public_key);
+        let signature: Signature = signing_key.sign(&challenge);
+        serde_json::json!({
+            "execution_id": execution_id(),
+            "ecdsa_public_key": ecdsa_public_key,
+            "ecdh_public_key": ecdh_public_key,
+            "signature": signature.to_bytes().to_vec(),
+            "client_slots": client_slots,
+        })
+    }
 
-        let (cert_dir, credential_id_dir) = temp_catalog_dirs("indexed-hit-accepted");
-        std::fs::write(cert_dir.join("voter.crt"), &on_roster_public_key).unwrap();
-        std::fs::write(credential_id_dir.join("voter.id"), b"voter-credential-id").unwrap();
-
-        let methods =
-            coordinator_browser_methods(shared, TEST_RP_ID, Some((&cert_dir, &credential_id_dir)))
-                .await;
-
-        let ecdsa_public_key = b"ecdsa-pub".to_vec();
-        let ecdh_public_key = b"ecdh-pub".to_vec();
-        let challenge = webauthn_bind_challenge(&ecdsa_public_key, &ecdh_public_key);
-        let assertion = make_assertion(&signing_key, &challenge);
-        let params = bind_params(
-            &assertion,
-            &ecdsa_public_key,
-            &ecdh_public_key,
-            b"voter-credential-id",
-        );
-
-        // WebauthnBindingResponse only derives Serialize (it's an output-only wire type,
-        // the server never parses one back in) - a plain Value avoids adding a
-        // test-only Deserialize derive to a production type just for this.
-        let response: serde_json::Value = methods
-            .call("browser_bind_webauthn_identity", (params,))
-            .await
-            .expect("an indexed, on-roster credential must be able to bind");
-        let resolved_identity: Vec<u8> =
-            serde_json::from_value(response["client_identity"].clone())
-                .expect("client_identity field");
-        assert_eq!(resolved_identity, on_roster_public_key);
+    async fn call(
+        methods: &Methods,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, jsonrpsee::server::MethodsError> {
+        methods.call(method, (params,)).await
     }
 
     #[tokio::test]
-    async fn bind_rejects_a_globally_indexed_credential_not_on_this_executions_roster() {
-        // Registered somewhere on this deployment (has a credential-ID index entry) but
-        // never admitted to *this* execution's roster - the exact scenario the roster
-        // re-check after an index hit exists to catch (see the handler's own comment).
-        let intruder_signing_key = SigningKey::from_bytes(&[77u8; 32].into()).unwrap();
-        let intruder_public_key = VerifyingKey::from(&intruder_signing_key)
-            .to_sec1_bytes()
-            .to_vec();
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            vec![20],
-            vec![21],
-        )));
+    async fn webauthn_bind_associates_a_pre_registered_passkey() {
+        let passkey = test_signing_key();
+        let identity = uncompressed_public_key(&passkey);
+        let shared = coordinator(
+            voter_slots(2),
+            pre_registered(&[other_identity(), identity.clone()]),
+        );
+        let methods = coordinator_browser_methods(shared.clone(), &browser_listener());
+        let session_key = SigningKey::from_bytes(&[21u8; 32].into()).unwrap();
 
-        let (cert_dir, credential_id_dir) = temp_catalog_dirs("off-roster-rejected");
-        std::fs::write(cert_dir.join("intruder.crt"), &intruder_public_key).unwrap();
-        std::fs::write(
-            credential_id_dir.join("intruder.id"),
-            b"intruder-credential-id",
+        let response = call(
+            &methods,
+            "browser_bind_webauthn_identity",
+            webauthn_bind_params(&passkey, &session_key, b"ecdh"),
         )
-        .unwrap();
+        .await
+        .expect("a pre-registered passkey binds");
+        let client_identity: Vec<u8> =
+            serde_json::from_value(response["client_identity"].clone()).unwrap();
+        assert_eq!(client_identity, identity);
+        assert_eq!(response["client_admission"]["client_index"], 1);
 
-        let methods =
-            coordinator_browser_methods(shared, TEST_RP_ID, Some((&cert_dir, &credential_id_dir)))
-                .await;
+        let token = response["session_token"].as_str().unwrap();
+        let status = call(
+            &methods,
+            "browser_execution_status",
+            signed_call(
+                "browser_execution_status",
+                execution_id(),
+                &session_key,
+                token,
+                &serde_json::json!(null),
+            ),
+        )
+        .await
+        .expect("the bound session reads its status");
+        assert_eq!(status["client_index"], 1);
+        assert_eq!(status["input_indices"], serde_json::json!([1]));
+        assert_eq!(status["total_inputs"], 2);
+        assert_eq!(status["output_ready"], false);
+    }
 
-        let ecdsa_public_key = b"ecdsa-pub".to_vec();
-        let ecdh_public_key = b"ecdh-pub".to_vec();
-        let challenge = webauthn_bind_challenge(&ecdsa_public_key, &ecdh_public_key);
-        let assertion = make_assertion(&intruder_signing_key, &challenge);
-        let params = bind_params(
-            &assertion,
-            &ecdsa_public_key,
-            &ecdh_public_key,
-            b"intruder-credential-id",
-        );
+    #[tokio::test]
+    async fn webauthn_bind_refuses_an_unregistered_passkey_and_an_open_execution() {
+        let passkey = test_signing_key();
+        let session_key = SigningKey::from_bytes(&[21u8; 32].into()).unwrap();
 
-        let result: Result<serde_json::Value, _> = methods
-            .call("browser_bind_webauthn_identity", (params,))
-            .await;
+        let shared = coordinator(voter_slots(1), pre_registered(&[other_identity()]));
+        let methods = coordinator_browser_methods(shared, &browser_listener());
+        assert!(call(
+            &methods,
+            "browser_bind_webauthn_identity",
+            webauthn_bind_params(&passkey, &session_key, b"ecdh"),
+        )
+        .await
+        .is_err());
+
+        let open = coordinator(voter_slots(1), AdmissionPolicy::Open);
+        let methods = coordinator_browser_methods(open, &browser_listener());
+        let error = call(
+            &methods,
+            "browser_bind_webauthn_identity",
+            webauthn_bind_params(&passkey, &session_key, b"ecdh"),
+        )
+        .await
+        .unwrap_err();
         assert!(
-            result.is_err(),
-            "a globally-indexed but off-roster identity must not be able to bind, got {result:?}",
+            error.to_string().contains("browser_bind_open_identity"),
+            "{error}"
         );
     }
 
     #[tokio::test]
-    async fn bind_rejects_a_second_ceremony_after_the_identity_already_submitted() {
-        let signing_key = test_signing_key();
-        let public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            public_key.clone(),
-            vec![21],
-        )));
-        let methods = coordinator_browser_methods(shared.clone(), TEST_RP_ID, None).await;
+    async fn open_bind_makes_the_session_key_the_identity_of_a_free_slot() {
+        let shared = coordinator(voter_slots(2), AdmissionPolicy::Open);
+        let methods = coordinator_browser_methods(shared.clone(), &browser_listener());
+        let voter = test_signing_key();
 
-        let ecdsa_public_key = b"ecdsa-pub".to_vec();
-        let ecdh_public_key = b"ecdh-pub".to_vec();
-        let challenge = webauthn_bind_challenge(&ecdsa_public_key, &ecdh_public_key);
-        // Increasing sign_count across the two binds (1, then 2) so SignCounts' own check
-        // can't be what rejects the second bind - this test isolates the already-submitted
-        // check specifically.
-        let first_assertion =
-            make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 1);
-        let first_params = bind_params(&first_assertion, &ecdsa_public_key, &ecdh_public_key, b"");
-        methods
-            .call::<_, serde_json::Value>("browser_bind_webauthn_identity", (first_params,))
+        let response = call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh-a", Some(ClientSlotRange::ALL)),
+        )
+        .await
+        .expect("a browser binds a free slot of an open execution");
+        let client_identity: Vec<u8> =
+            serde_json::from_value(response["client_identity"].clone()).unwrap();
+        assert_eq!(client_identity, uncompressed_public_key(&voter));
+        assert_eq!(response["client_admission"]["client_index"], 0);
+
+        let again = call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh-a", Some(ClientSlotRange::ALL)),
+        )
+        .await
+        .expect("binding again is idempotent");
+        assert_eq!(again["client_admission"]["client_index"], 0);
+        assert!(shared.lock().await.executions[&execution_id()]
+            .admissions
+            .slot_of(&client_identity)
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn open_bind_refuses_bad_binds_and_pre_registered_executions() {
+        let voter = test_signing_key();
+        let shared = coordinator(voter_slots(1), AdmissionPolicy::Open);
+        let methods = coordinator_browser_methods(shared, &browser_listener());
+
+        assert!(
+            call(
+                &methods,
+                "browser_bind_open_identity",
+                open_bind_params(&voter, b"ecdh", None),
+            )
             .await
-            .expect("first bind, before anything has been submitted");
+            .is_err(),
+            "a browser has to say which slots it can use"
+        );
 
-        // public_key is assigned input index 0 in coordinator_with_two_browser_clients -
-        // simulate that this identity's input has since been submitted, without needing to
-        // drive the full reserve/mask/submit RPC flow just to set up this one field.
+        let mut bad_signature = open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL));
+        bad_signature["ecdh_public_key"] = serde_json::json!(b"other-ecdh".to_vec());
+        assert!(call(&methods, "browser_bind_open_identity", bad_signature)
+            .await
+            .is_err());
+
+        let mut compressed = open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL));
+        compressed["ecdsa_public_key"] = serde_json::json!(VerifyingKey::from(&voter)
+            .to_encoded_point(true)
+            .as_bytes()
+            .to_vec());
+        assert!(call(&methods, "browser_bind_open_identity", compressed)
+            .await
+            .is_err());
+
+        let pre = coordinator(voter_slots(1), pre_registered(&[other_identity()]));
+        let methods = coordinator_browser_methods(pre, &browser_listener());
+        assert!(call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
+        )
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn a_browser_reserves_and_submits_its_range_signed_by_its_session_key() {
+        let shared = coordinator(voter_slots(1), AdmissionPolicy::Open);
+        let methods = coordinator_browser_methods(shared.clone(), &browser_listener());
+        let voter = test_signing_key();
+        let session_key = uncompressed_public_key(&voter);
+        let response = call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
+        )
+        .await
+        .unwrap();
+        let token = response["session_token"].as_str().unwrap().to_string();
+
         shared
             .lock()
             .await
             .executions
             .get_mut(&execution_id())
-            .expect("execution")
-            .masked_inputs[0] = Some(vec![1, 2, 3]);
+            .unwrap()
+            .round = Round::InputMaskReservation;
+        call(
+            &methods,
+            "browser_reserve_mask_indices",
+            signed_call(
+                "browser_reserve_mask_indices",
+                execution_id(),
+                &voter,
+                &token,
+                &serde_json::json!([0]),
+            ),
+        )
+        .await
+        .expect("the browser reserves its admitted range");
 
-        let second_assertion =
-            make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 2);
-        let second_params =
-            bind_params(&second_assertion, &ecdsa_public_key, &ecdh_public_key, b"");
-        let result: Result<serde_json::Value, _> = methods
-            .call("browser_bind_webauthn_identity", (second_params,))
-            .await;
-        assert!(
-            result.is_err(),
-            "a second bind for an identity that already submitted must be rejected, got {result:?}",
-        );
-    }
-
-    #[tokio::test]
-    async fn bind_still_allows_a_second_ceremony_before_submission() {
-        // The reload-recovery case: nothing has been submitted yet, so a second full ceremony
-        // for the same identity (e.g. client-side storage didn't survive a reload - see the
-        // design plan) must still succeed.
-        let signing_key = test_signing_key();
-        let public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            public_key.clone(),
-            vec![21],
-        )));
-        let methods = coordinator_browser_methods(shared, TEST_RP_ID, None).await;
-
-        let ecdsa_public_key = b"ecdsa-pub".to_vec();
-        let ecdh_public_key = b"ecdh-pub".to_vec();
-        let challenge = webauthn_bind_challenge(&ecdsa_public_key, &ecdh_public_key);
-
-        let first_assertion =
-            make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 1);
-        let first_params = bind_params(&first_assertion, &ecdsa_public_key, &ecdh_public_key, b"");
-        methods
-            .call::<_, serde_json::Value>("browser_bind_webauthn_identity", (first_params,))
-            .await
-            .expect("first bind");
-
-        let second_assertion =
-            make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 2);
-        let second_params =
-            bind_params(&second_assertion, &ecdsa_public_key, &ecdh_public_key, b"");
-        methods
-            .call::<_, serde_json::Value>("browser_bind_webauthn_identity", (second_params,))
-            .await
-            .expect("a second bind before submission must still succeed");
-    }
-
-    #[tokio::test]
-    async fn bind_rejects_a_second_ceremony_whose_sign_count_did_not_increase() {
-        let signing_key = test_signing_key();
-        let public_key = VerifyingKey::from(&signing_key).to_sec1_bytes().to_vec();
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            public_key.clone(),
-            vec![21],
-        )));
-        let methods = coordinator_browser_methods(shared, TEST_RP_ID, None).await;
-
-        let ecdsa_public_key = b"ecdsa-pub".to_vec();
-        let ecdh_public_key = b"ecdh-pub".to_vec();
-        let challenge = webauthn_bind_challenge(&ecdsa_public_key, &ecdh_public_key);
-
-        let first_assertion =
-            make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 5);
-        let first_params = bind_params(&first_assertion, &ecdsa_public_key, &ecdh_public_key, b"");
-        methods
-            .call::<_, serde_json::Value>("browser_bind_webauthn_identity", (first_params,))
-            .await
-            .expect("first bind, establishes the sign_count baseline");
-
-        // Same credential, a second ceremony whose signCount didn't increase past the
-        // first - exactly the WebAuthn Level 3 §7.2 step 20 clone signal.
-        let second_assertion =
-            make_assertion_with_sign_count(&signing_key, &challenge, TEST_ORIGIN, true, true, 5);
-        let second_params =
-            bind_params(&second_assertion, &ecdsa_public_key, &ecdh_public_key, b"");
-        let result: Result<serde_json::Value, _> = methods
-            .call("browser_bind_webauthn_identity", (second_params,))
-            .await;
-        assert!(
-            result.is_err(),
-            "a non-increasing signCount must reject the bind, got {result:?}",
-        );
-    }
-
-    #[test]
-    fn resolve_ecdh_public_key_is_scoped_by_execution_not_just_identity() {
-        let mut bindings = WebauthnBindings::default();
-        let identity: ClientIdentity = vec![42];
-        let exec_a = ExecutionId::from_bytes([1; 32]);
-        let exec_b = ExecutionId::from_bytes([2; 32]);
-
-        // The same registered voter binds into two different, concurrently-running
-        // executions - this is exactly the "several elections at once" scenario that used
-        // to silently let the second bind steal the first execution's output-encryption
-        // target, since the old by_client_identity map was keyed by identity alone.
-        bindings.insert(
-            Some(exec_a),
-            WebauthnBinding {
-                client_identity: identity.clone(),
-                ecdsa_public_key: vec![0xA1],
-                ecdh_public_key: vec![0xA; 65],
-            },
-        );
-        bindings.insert(
-            Some(exec_b),
-            WebauthnBinding {
-                client_identity: identity.clone(),
-                ecdsa_public_key: vec![0xB1],
-                ecdh_public_key: vec![0xB; 65],
-            },
-        );
-
-        assert_eq!(
-            bindings.resolve_ecdh_public_key(exec_a, &identity),
-            Some(vec![0xA; 65]),
-            "execution A must still resolve its own key, not execution B's",
-        );
-        assert_eq!(
-            bindings.resolve_ecdh_public_key(exec_b, &identity),
-            Some(vec![0xB; 65]),
-            "execution B must resolve its own key",
-        );
-    }
-
-    #[test]
-    fn insert_without_an_execution_id_does_not_populate_the_secondary_index() {
-        let mut bindings = WebauthnBindings::default();
-        let identity: ClientIdentity = vec![42];
-        let exec_a = ExecutionId::from_bytes([1; 32]);
-
-        // The party-side call site - see insert()'s own doc for why None is correct there.
-        bindings.insert(
-            None,
-            WebauthnBinding {
-                client_identity: identity.clone(),
-                ecdsa_public_key: vec![0xA1],
-                ecdh_public_key: vec![0xA; 65],
-            },
-        );
-
-        assert_eq!(bindings.resolve_ecdh_public_key(exec_a, &identity), None);
-    }
-
-    #[test]
-    fn pin_binding_from_token_re_affirms_the_execution_scoped_entry() {
-        let mut bindings = WebauthnBindings::default();
-        let identity: ClientIdentity = vec![42];
-        let exec = execution_id();
-
-        // Tab 1 binds - key A, token A.
-        let token_a = bindings.insert(
-            Some(exec),
-            WebauthnBinding {
-                client_identity: identity.clone(),
-                ecdsa_public_key: vec![0xA1],
-                ecdh_public_key: vec![0xA; 65],
-            },
-        );
-        // A second, still-legitimate bind for the same identity (e.g. a different tab,
-        // before either has submitted) - overwrites the live entry to key B.
-        bindings.insert(
-            Some(exec),
-            WebauthnBinding {
-                client_identity: identity.clone(),
-                ecdsa_public_key: vec![0xB1],
-                ecdh_public_key: vec![0xB; 65],
-            },
-        );
-        assert_eq!(
-            bindings.resolve_ecdh_public_key(exec, &identity),
-            Some(vec![0xB; 65]),
-            "sanity check: the second bind must have moved the live entry to key B first",
-        );
-
-        // Tab 1 submits, using its own still-valid token A - this must restore key A as the
-        // output-encryption target, not leave key B in place.
-        bindings.pin_binding_from_token(exec, &token_a);
-        assert_eq!(
-            bindings.resolve_ecdh_public_key(exec, &identity),
-            Some(vec![0xA; 65]),
-            "the session that actually submitted (token A, key A) must win, not whichever bound last",
-        );
-    }
-
-    #[tokio::test]
-    async fn submitting_pins_the_encryption_key_despite_an_earlier_interleaved_rebind() {
-        let request_signing_key = SigningKey::from_bytes(&[55u8; 32].into()).unwrap();
-        let request_ecdsa_public_key = VerifyingKey::from(&request_signing_key)
-            .to_sec1_bytes()
-            .to_vec();
-        let identity_signing_key = test_signing_key();
-        let identity_public_key = VerifyingKey::from(&identity_signing_key)
-            .to_sec1_bytes()
-            .to_vec();
-        let shared = Arc::new(Mutex::new(coordinator_with_two_browser_clients(
-            identity_public_key.clone(),
-            vec![21],
-        )));
-        let methods = coordinator_browser_methods(shared.clone(), TEST_RP_ID, None).await;
-
-        // Tab 1 binds - real ecdh key A, real signing key for subsequent requests.
-        let ecdh_key_a = b"ecdh-key-a".to_vec();
-        let challenge_a = webauthn_bind_challenge(&request_ecdsa_public_key, &ecdh_key_a);
-        let bind_a = make_assertion_with_sign_count(
-            &identity_signing_key,
-            &challenge_a,
-            TEST_ORIGIN,
-            true,
-            true,
-            1,
-        );
-        let bind_a_params = bind_params(&bind_a, &request_ecdsa_public_key, &ecdh_key_a, b"");
-        let bind_a_response: serde_json::Value = methods
-            .call("browser_bind_webauthn_identity", (bind_a_params,))
-            .await
-            .expect("tab 1 bind");
-        let session_token_a: String =
-            serde_json::from_value(bind_a_response["session_token"].clone()).unwrap();
-
-        // A different tab rebinds the same identity before anything is submitted - still
-        // legitimate, and moves the live WebauthnBindings entry to key B.
-        let ecdh_key_b = b"ecdh-key-b".to_vec();
-        let challenge_b = webauthn_bind_challenge(&request_ecdsa_public_key, &ecdh_key_b);
-        let bind_b = make_assertion_with_sign_count(
-            &identity_signing_key,
-            &challenge_b,
-            TEST_ORIGIN,
-            true,
-            true,
-            2,
-        );
-        let bind_b_params = bind_params(&bind_b, &request_ecdsa_public_key, &ecdh_key_b, b"");
-        methods
-            .call::<_, serde_json::Value>("browser_bind_webauthn_identity", (bind_b_params,))
-            .await
-            .expect("a different tab's rebind, still before anything has submitted");
-
-        // identity_public_key is assigned input index 0 in coordinator_with_two_browser_clients.
-        // Set up what reserve_mask_indices would otherwise establish, directly - this test is
-        // about the submit-time pin, not the reservation flow.
-        {
+        let nonce = {
             let mut coordinator = shared.lock().await;
-            let execution = coordinator
-                .executions
-                .get_mut(&execution_id())
-                .expect("execution");
+            let execution = coordinator.executions.get_mut(&execution_id()).unwrap();
             execution.round = Round::InputCollection;
-            execution.reserved_indices[0] = Some(identity_public_key.clone());
-        }
-
-        // Tab 1 submits, signed with its own still-valid session_token_a.
-        let body = serde_json::to_vec(&serde_json::json!({
-            "reserved_indices": [0u64],
-            "masked_inputs": [vec![7u8, 7, 7]],
-        }))
-        .unwrap();
-        let created = current_unix_time();
-        let nonce = test_nonce(9);
-        let message = authentication_message(
+            execution.registration_nonce
+        };
+        let inputs = vec![WireBytes(vec![5, 6, 7])];
+        let signing_bytes =
+            masked_inputs_signing_bytes(execution_id(), nonce, ClientIndex(0), 0, &inputs);
+        let signature: Signature = voter.sign(&signing_bytes);
+        call(
+            &methods,
             "browser_submit_masked_inputs",
-            execution_id(),
-            created,
-            &nonce,
-            &body,
-            &session_token_a,
-        );
-        let signature: Signature = request_signing_key.sign(&message);
-        let submit_params = serde_json::json!({
-            "execution_id": execution_id().as_bytes(),
-            "request": {
-                "public_key": request_ecdsa_public_key,
-                "created": created,
-                "nonce": nonce.to_vec(),
-                "signature": signature.to_bytes().to_vec(),
-                "body": body,
-                "session_token": session_token_a,
-            },
-        });
-        methods
-            .call::<_, serde_json::Value>("browser_submit_masked_inputs", (submit_params,))
-            .await
-            .expect("tab 1 submits with its own session token");
+            signed_call(
+                "browser_submit_masked_inputs",
+                execution_id(),
+                &voter,
+                &token,
+                &serde_json::json!({
+                    "first_index": 0,
+                    "masked_inputs": inputs,
+                    "signature": signature.to_bytes().to_vec(),
+                }),
+            ),
+        )
+        .await
+        .expect("the browser submits its range");
 
-        // The output-encryption target must now be key A - the session that actually
-        // submitted - not key B, which bound later but never submitted anything.
-        let bindings = shared.lock().await.webauthn_bindings.clone();
+        let coordinator = shared.lock().await;
+        let submission = coordinator.executions[&execution_id()]
+            .admissions
+            .slot_of(&session_key)
+            .and_then(|slot| slot.submission.clone())
+            .expect("the submission is recorded");
         assert_eq!(
-            bindings
-                .lock()
-                .await
-                .resolve_ecdh_public_key(execution_id(), &identity_public_key),
-            Some(ecdh_key_a),
+            submission.session_key.as_deref(),
+            Some(session_key.as_slice())
         );
+        assert_eq!(submission.masked_inputs, inputs);
+        verify_identity_signature(&session_key, &signing_bytes, &submission.signature)
+            .expect("the recorded signature is DER and verifies under the session key");
+    }
+
+    #[tokio::test]
+    async fn a_bad_session_signature_over_the_inputs_is_refused() {
+        let shared = coordinator(voter_slots(1), AdmissionPolicy::Open);
+        let methods = coordinator_browser_methods(shared.clone(), &browser_listener());
+        let voter = test_signing_key();
+        let response = call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
+        )
+        .await
+        .unwrap();
+        let token = response["session_token"].as_str().unwrap().to_string();
+        shared
+            .lock()
+            .await
+            .executions
+            .get_mut(&execution_id())
+            .unwrap()
+            .round = Round::InputMaskReservation;
+        call(
+            &methods,
+            "browser_reserve_mask_indices",
+            signed_call(
+                "browser_reserve_mask_indices",
+                execution_id(),
+                &voter,
+                &token,
+                &serde_json::json!([0]),
+            ),
+        )
+        .await
+        .unwrap();
+        shared
+            .lock()
+            .await
+            .executions
+            .get_mut(&execution_id())
+            .unwrap()
+            .round = Round::InputCollection;
+
+        // Signed over other bytes than masked_inputs_signing_bytes.
+        let signature: Signature = voter.sign(b"not the signing bytes");
+        assert!(call(
+            &methods,
+            "browser_submit_masked_inputs",
+            signed_call(
+                "browser_submit_masked_inputs",
+                execution_id(),
+                &voter,
+                &token,
+                &serde_json::json!({
+                    "first_index": 0,
+                    "masked_inputs": [WireBytes(vec![1])],
+                    "signature": signature.to_bytes().to_vec(),
+                }),
+            ),
+        )
+        .await
+        .is_err());
+    }
+
+    // ---- The nodes' browser methods ----
+
+    #[tokio::test]
+    async fn node_binds_record_execution_scoped_sessions_the_node_verifies_itself() {
+        let node = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
+        let sessions = BrowserSessions::default();
+        let methods = node_browser_methods(node.clone(), sessions.clone(), &browser_listener());
+        let voter = test_signing_key();
+        let passkey = SigningKey::from_bytes(&[23u8; 32].into()).unwrap();
+        let passkey_identity = uncompressed_public_key(&passkey);
+
+        let mut webauthn = webauthn_bind_params(&passkey, &voter, b"ecdh-webauthn");
+        webauthn["client_identity"] = serde_json::json!(passkey_identity);
+        let error = call(&methods, "browser_bind_webauthn_identity", webauthn.clone())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("not registered"), "{error}");
+        assert!(call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh-open", None),
+        )
+        .await
+        .is_err());
+
+        node.lock()
+            .await
+            .register_execution(execution_id())
+            .unwrap();
+        call(&methods, "browser_bind_webauthn_identity", webauthn.clone())
+            .await
+            .expect("the passkey's assertion binds the session on the node");
+        assert!(
+            sessions
+                .is_bound(
+                    execution_id(),
+                    &passkey_identity,
+                    &uncompressed_public_key(&voter)
+                )
+                .await
+        );
+        assert_eq!(
+            sessions.output_key(execution_id(), &passkey_identity).await,
+            Some(b"ecdh-webauthn".to_vec())
+        );
+
+        let mut forged = webauthn;
+        forged["client_identity"] = serde_json::json!(vec![0x04; 65]);
+        assert!(call(&methods, "browser_bind_webauthn_identity", forged)
+            .await
+            .is_err());
+
+        call(
+            &methods,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh-open", None),
+        )
+        .await
+        .expect("an open bind on the node");
+        let open_identity = uncompressed_public_key(&voter);
+        assert!(
+            sessions
+                .is_bound(execution_id(), &open_identity, &open_identity)
+                .await
+        );
+    }
+
+    /// STO-977: a malicious node relays the browser's bind to an honest node, returns the honest
+    /// node's token as its own, and forwards the mask request the browser then signs.
+    #[tokio::test]
+    async fn a_node_refuses_a_request_relayed_by_the_node_it_was_signed_for() {
+        let voter = test_signing_key();
+        let identity = uncompressed_public_key(&voter);
+        let node = Arc::new(Mutex::new(NodeRPCServerInternal::new()));
+        node.lock()
+            .await
+            .register_execution(execution_id())
+            .unwrap();
+        let honest = node_browser_methods(
+            node.clone(),
+            BrowserSessions::default(),
+            &browser_listener(),
+        );
+
+        let relayed_bind = call(
+            &honest,
+            "browser_bind_open_identity",
+            open_bind_params(&voter, b"ecdh", Some(ClientSlotRange::ALL)),
+        )
+        .await
+        .expect("a bind names no server, so relaying it succeeds");
+        assert_eq!(relayed_bind["client_identity"], serde_json::json!(identity));
+        let honest_token = relayed_bind["session_token"].as_str().unwrap();
+        let ask = |audience: &str| {
+            signed_call_to(
+                audience,
+                "browser_assigned_mask_shares",
+                execution_id(),
+                &voter,
+                honest_token,
+                &serde_json::json!({"start": 0, "count": 1}),
+            )
+        };
+
+        let error = call(
+            &honest,
+            "browser_assigned_mask_shares",
+            ask("malicious.example.com:31416"),
+        )
+        .await
+        .expect_err("the browser signed this request for another node");
+        assert!(error.to_string().contains("signature"), "{error}");
+
+        // The same request addressed to this node is served, so only the audience decided.
+        call(&honest, "browser_assigned_mask_shares", ask(TEST_AUDIENCE))
+            .await
+            .expect("a request for this node");
+    }
+
+    #[test]
+    fn an_audience_is_exactly_what_a_browser_url_gives() {
+        for audience in [
+            "party0.example.com",
+            "party0.example.com:31416",
+            "127.0.0.1:31416",
+            "[::1]:31416",
+        ] {
+            check_audience(audience).unwrap();
+        }
+        for audience in [
+            "",
+            "Party0.example.com",
+            "party0.example.com:443",
+            "wss://party0.example.com",
+            "party0.example.com/path",
+            "user@party0.example.com",
+        ] {
+            assert!(check_audience(audience).is_err(), "{audience:?}");
+        }
     }
 }
